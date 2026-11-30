@@ -26,6 +26,9 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <sys/param.h>
+#include <sys/types.h>
+#include <sys/reent.h>
+#include <unistd.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_attr.h"
@@ -134,14 +137,35 @@ static void IRAM_ATTR log_put(const char *p, size_t n)
     }
 }
 
-static int log_vprintf(const char *fmt, va_list ap)
+#if CONFIG_AIRFLASH_STDOUT_CAPTURE
+// printf(), puts(), putchar(), std::cout, fprintf(stderr, ...): newlib hands stdout/stderr bytes to _write_r (ESP-IDF's
+// VFS) on their way to USB/UART. CMakeLists.txt links with --wrap=_write_r, so newlib's calls land here first: copy,
+// then pass them on unchanged. ESP_LOGx with ESP-IDF's default output arrives here too (it prints with vprintf), whole
+// and in order with printf, so log_vprintf leaves those lines to this function.
+ssize_t __real__write_r(struct _reent *r, int fd, const void *data, size_t size);
+ssize_t __wrap__write_r(struct _reent *r, int fd, const void *data, size_t size)
+{
+    if ((fd == STDOUT_FILENO || fd == STDERR_FILENO) && s_store_ready && !xPortInIsrContext()) {
+        // in slices: the lock turns interrupts off, keep that short even for a big fwrite()
+        for (size_t off = 0; off < size; off += 256) {
+            portENTER_CRITICAL_SAFE(&s_log_lock);
+            log_put((const char *)data + off, MIN(size - off, 256));
+            portEXIT_CRITICAL_SAFE(&s_log_lock);
+        }
+    }
+    return __real__write_r(r, fd, data, size);
+}
+#endif
+
+// Only for a project's own vprintf hook. Kept out of log_vprintf so the line buffer below costs stack only then:
+// GCC reserves a function's whole frame on entry, even for the branch that doesn't use it.
+static int __attribute__((noinline)) log_vprintf_custom(const char *fmt, va_list ap)
 {
     va_list copy;
     va_copy(copy, ap);
     int ret = s_orig_vprintf(fmt, ap);  // still print to USB/UART (or the project's own hook)
 
     // format outside the lock, copy inside it (the lock disables interrupts, so keep it short)
-    // It formats into a 192-byte buffer on the caller's stack: every ESP_LOGx call needs ~256 B more stack in its task.
     // ponytail: lines over 191 chars are cut in the stream (USB still gets them whole)
     char line[192];
     int n = vsnprintf(line, sizeof line, fmt, copy);
@@ -156,6 +180,16 @@ static int log_vprintf(const char *fmt, va_list ap)
         portEXIT_CRITICAL_SAFE(&s_log_lock);
     }
     return ret;
+}
+
+static int log_vprintf(const char *fmt, va_list ap)
+{
+#if CONFIG_AIRFLASH_STDOUT_CAPTURE
+    if (s_orig_vprintf == vprintf) {
+        return vprintf(fmt, ap);  // ESP-IDF's default: goes to stdout, where __wrap__write_r copies it
+    }
+#endif
+    return log_vprintf_custom(fmt, ap);
 }
 
 #if CONFIG_AIRFLASH_ROM_LOGS
@@ -1090,7 +1124,7 @@ esp_err_t airflash_start(void)
     load_token();  // before anything is served
     if (!s_key[0]) {
         ESP_LOGW(TAG, "no airflash token on this board: anyone on this network can flash it and read its logs "
-                      "(reinstall the updater over USB to set one)");
+                      "(run idf.py -p <port> airflash-install to set one)");
     }
 
 #if CONFIG_AIRFLASH_WIFI_ENABLE

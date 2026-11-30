@@ -1,19 +1,42 @@
 menu "airflash"
+    config AIRFLASH_WIFI_SSID
+        string "Wi-Fi SSID (2.4 GHz), if your app has none"
+        default ""
+        help
+            Only needed if your app has no Wi-Fi settings of its own in menuconfig: the USB install
+            (`idf.py -p <port> airflash-install`) gives the updater your app's Wi-Fi when it finds it
+            (CONFIG_EXAMPLE_WIFI_SSID from example_connect(), CONFIG_ESP_WIFI_SSID, CONFIG_WIFI_SSID), else this
+            one (2.4 GHz). Also used by airflash's built-in Wi-Fi if you turn that on; compiled into the app only
+            with "Connect to Wi-Fi inside airflash_start()" on.
+
+    config AIRFLASH_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+        help
+            Only needed if your app has no Wi-Fi settings of its own in menuconfig: the USB install
+            (`idf.py -p <port> airflash-install`) gives the updater your app's Wi-Fi when it finds it
+            (CONFIG_EXAMPLE_WIFI_SSID from example_connect(), CONFIG_ESP_WIFI_SSID, CONFIG_WIFI_SSID), else this
+            one (2.4 GHz). Also used by airflash's built-in Wi-Fi if you turn that on; compiled into the app only
+            with "Connect to Wi-Fi inside airflash_start()" on.
+
     config AIRFLASH_WIFI_ENABLE
         bool "Connect to Wi-Fi inside airflash_start()"
         default n
         help
-            Turn ON only if your app has no networking of its own. Apps that already connect
-            (example_connect(), own Wi-Fi code, Ethernet) leave this off and call
-            airflash_start() after the network is up.
+            For apps without their own Wi-Fi code: airflash_start() joins the Wi-Fi above. Apps that already
+            connect (example_connect(), own Wi-Fi code, Ethernet) leave this off and call airflash_start()
+            after the network is up.
 
-    config AIRFLASH_WIFI_SSID
-        string "Wi-Fi SSID (2.4 GHz)"
-        depends on AIRFLASH_WIFI_ENABLE
-
-    config AIRFLASH_WIFI_PASSWORD
-        string "Wi-Fi password"
-        depends on AIRFLASH_WIFI_ENABLE
+    config AIRFLASH_PAIRING_TOKEN
+        string "Pairing token (empty = generate one)"
+        default ""
+        help
+            Empty: the USB install creates a random token once per laptop (~/.airflash/token) and uses it for
+            every board installed from this laptop.
+            Set: use this token instead (printable ASCII without spaces, 1-63 characters), e.g. one shared
+            by a team. If ~/.airflash/token doesn't exist yet, the install saves it there for the airflash tool.
+            Used only by the USB install (`idf.py -p <port> airflash-install`), which writes it into the board's
+            upd_cfg partition; never compiled into the app. A random token is stronger than a short custom one.
 
     config AIRFLASH_HOSTNAME
         string "mDNS hostname (<name>.local), empty = airflash-XXXX"
@@ -50,14 +73,6 @@ menu "airflash"
             challenge-response (the board's pairing token), so plain `nc <ip> 3333` and
             `idf.py -p socket://<ip>:3333 monitor` don't work.
 
-    config AIRFLASH_LOG_CLIENTS
-        int "Log viewers at the same time"
-        default 3
-        range 1 5
-        help
-            e.g. `airflash.py logs` and `idf.py airflash-monitor` side by side. Each viewer uses one lwIP socket
-            (CONFIG_LWIP_MAX_SOCKETS, default 10, shared with your app).
-
     config AIRFLASH_LOG_BUF_SIZE
         int "Log ring buffer size (bytes)"
         default 16384
@@ -67,58 +82,6 @@ menu "airflash"
             (not power-off), so the lines before a crash can still be read after the reboot.
             Not PSRAM: its cache is thrown away on reset, losing exactly the newest lines.
             Each new stream connection replays what's still in here.
-
-    config AIRFLASH_ROM_LOGS
-        bool "Also capture esp_rom_printf output"
-        default y
-        help
-            Uses the ROM's second printf channel, so ESP_EARLY_LOGx lines (most startup lines), the task
-            watchdog report and the core dump's "saved" lines also reach the stream.
-
-    config AIRFLASH_EARLY_LOGS
-        bool "Capture logs from before app_main()"
-        default y
-        help
-            Starts capturing at the very start of the app: on IDF 5.3+ from the first startup stage,
-            before the CPU frequency, app info, chip revision, heap and flash lines; the ESP_LOGx hook
-            follows from a global constructor, still before app_main(). Off: capturing starts in
-            airflash_start().
-
-    config AIRFLASH_PANIC_TEXT
-        bool "Capture the panic handler's own text (Guru Meditation, registers, backtrace)"
-        default y
-        depends on !ESP_SYSTEM_PANIC_SILENT_REBOOT
-        help
-            The panic handler writes straight to the UART/USB hardware, past every log hook. With this on,
-            airflash intercepts its print functions at link time (-Wl,--wrap) and copies the text into
-            the log buffer too, so the stream shows the crash just as the serial monitor did.
-            Needs IDF 5.2+; skipped when the BLE controller's "wrap panic handler" log option is on.
-            When off (or nothing was captured), the next boot prints a summary rebuilt from the core dump.
-
-    config AIRFLASH_COREDUMP_LOG_TAIL
-        int "Log bytes stored inside the core dump (0 = off)"
-        default 4096
-        range 0 16384
-        depends on ESP_COREDUMP_ENABLE_TO_FLASH && ESP_COREDUMP_DATA_FORMAT_ELF
-        help
-            The newest N bytes of the crashed boot's logs, kept in a RAM area every core dump saves.
-            The log buffer itself is gone once the updater takes over after a rollback; the core dump
-            stays in flash, so `airflash.py coredump` can still show the lines before the crash.
-            Costs N bytes of internal RAM, N bytes of app image (it's initialized data) and N bytes
-            of core dump.
-
-    config AIRFLASH_ROLLBACK_TIMEOUT_S
-        int "Seconds a newly flashed app gets to get on the network (0 = no limit)"
-        default 60
-        range 0 3600
-        help
-            Only on the first boot after a flash, while the app is still pending verify. The app is on
-            the network once airflash_start() has run and an interface (Wi-Fi or Ethernet) has an IPv4
-            address; then it's confirmed (see below). If not in time (wrong Wi-Fi password,
-            airflash_start() never reached, ...), airflash aborts with the reason, e.g.
-            "airflash: not on the network 60 s after boot (Wi-Fi 'home': reason 15 4WAY_HANDSHAKE_TIMEOUT)".
-            The core dump keeps that message, and the bootloader rolls back to the updater, so the
-            board stays reachable for the next flash. An app that confirms itself in time also ends it.
 
     config AIRFLASH_AUTO_MARK_VALID
         bool "Confirm a new app as soon as it's on the network"
@@ -132,15 +95,54 @@ menu "airflash"
         default 3
         range 0 100
         help
-            A confirmed app that crashes (panic or watchdog) on every boot before it's on the network can
-            never be reached again. After this many such boots in a row, airflash marks it invalid: the
-            bootloader starts the updater instead (its /info says running_because: app_crash_loop),
-            ready for a fixed build. Brownout, power-on and software resets never count, and neither
-            does the first boot after a flash (the rollback handles that one).
+            A confirmed app that crashes (panic or watchdog) within 30 s of every boot, before it's on the
+            network, can never be reached again. After this many such boots in a row, airflash marks it
+            invalid: the bootloader starts the updater instead (its /info says running_because:
+            app_crash_loop), ready for a fixed build. Brownout, power-on and software resets never count,
+            and neither does the first boot after a flash (the rollback handles that one).
 
+    # Fixed settings below: no prompt, so they're not in menuconfig and can't be changed.
+
+    # log viewers at the same time (each uses one lwIP socket)
+    config AIRFLASH_LOG_CLIENTS
+        int
+        default 3
+
+    # esp_rom_printf output too (ESP_EARLY_LOGx, task watchdog report), via the ROM's second printf channel
+    config AIRFLASH_ROM_LOGS
+        bool
+        default y
+
+    # capture from the first startup stage, before app_main()
+    config AIRFLASH_EARLY_LOGS
+        bool
+        default y
+
+    # printf() and other stdout/stderr output (-Wl,--wrap=_write_r)
+    config AIRFLASH_STDOUT_CAPTURE
+        bool
+        default y
+
+    # the panic handler's own text (Guru Meditation, registers, backtrace) via -Wl,--wrap
+    config AIRFLASH_PANIC_TEXT
+        bool
+        default y
+        depends on !ESP_SYSTEM_PANIC_SILENT_REBOOT
+
+    # newest log bytes kept inside every core dump (costs this much internal RAM and app image)
+    config AIRFLASH_COREDUMP_LOG_TAIL
+        int
+        default 4096
+        depends on ESP_COREDUMP_ENABLE_TO_FLASH && ESP_COREDUMP_DATA_FORMAT_ELF
+
+    # seconds a newly flashed app gets to get on the network before it's rolled back
+    config AIRFLASH_ROLLBACK_TIMEOUT_S
+        int
+        default 60
+
+    # a crash counts toward the crash loop only within this many seconds of boot
     config AIRFLASH_CRASH_LOOP_WINDOW_S
-        int "A crash counts if it happens within this many seconds of boot"
+        int
         default 30
-        range 1 3600
         depends on AIRFLASH_CRASH_LOOP_COUNT != 0
 endmenu

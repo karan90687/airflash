@@ -1,0 +1,9 @@
+# airflash supports the ESP32-S3
+CONFIG_IDF_TARGET="esp32s3"
+
+# Save a core dump to flash when the app crashes: idf.py airflash-coredump downloads and decodes it
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
+# A 1.5 MB app partition (with core dumps on, ESP-IDF picks its "single app large + coredump" table).
+# On the board, airflash-install generates its own layout from this table: updater, your app, coredump.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y

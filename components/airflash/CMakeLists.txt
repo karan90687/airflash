@@ -3,6 +3,25 @@ idf_component_register(SRCS "airflash.c"
                        PRIV_REQUIRES esp_http_server app_update esp_partition spi_flash espcoredump
                                      esp_wifi esp_netif esp_event esp_timer nvs_flash lwip mbedtls)
 
+# The idf.py airflash-* commands come from tool/idf_ext.py, and ESP-IDF 5.x only loads idf.py extensions from the
+# project folder: say how to link it. A build step (not a configure-time message), so it shows on every build until the
+# link is there; configuring only happens on the first build or after a settings change. Not in the early requirements pass.
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    idf_build_get_property(project_dir PROJECT_DIR)
+    file(RELATIVE_PATH ext "${project_dir}" "${COMPONENT_DIR}/tool/idf_ext.py")
+    set(hint "${CMAKE_BINARY_DIR}/airflash_idf_ext_hint.cmake")
+    file(WRITE "${hint}" "if(NOT EXISTS \"${project_dir}/idf_ext.py\")
+  message(NOTICE \"\nairflash: the idf.py airflash-* commands aren't set up in this project yet. Run once, in ${project_dir}:\n  ln -s ${ext} idf_ext.py\n(Windows: copy ${ext} idf_ext.py, and copy it again after updating the component.)\nThen: idf.py -p <port> airflash-install\n\")
+endif()
+")
+    add_custom_target(airflash_idf_ext_hint ALL COMMAND "${CMAKE_COMMAND}" -P "${hint}" VERBATIM)
+endif()
+
+# AIRFLASH_STDOUT_CAPTURE: printf() & co. reach the console through newlib's _write_r, past the ESP_LOGx hook.
+if(CONFIG_AIRFLASH_STDOUT_CAPTURE)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=_write_r")
+endif()
+
 # AIRFLASH_PANIC_TEXT: the panic handler prints straight to the UART/USB hardware, so its print functions are
 # intercepted at link time. --wrap=X sends every call to X from another object file to __wrap_X (in airflash.c),
 # which copies the text into the log buffer and calls the original, reachable as __real_X.

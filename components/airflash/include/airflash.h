@@ -22,7 +22,7 @@ extern "C" {
  * running, without airflash or the part that failed. No need for ESP_ERROR_CHECK().
  * It logs the reset reason (and, after a crash, where to get the crash dump).
  * On the first boot after a flash, the app is confirmed once airflash_start() has started and it has an IP address;
- * if that hasn't happened AIRFLASH_ROLLBACK_TIMEOUT_S after boot (failed, not called, no IP), the board rolls back
+ * if that hasn't happened 60 s after boot (failed, not called, no IP), the board rolls back
  * to the updater, so it stays flashable.
  * The log buffer survives software resets, crashes and watchdog resets, so the lines before a crash are kept,
  * including the panic handler's own text.

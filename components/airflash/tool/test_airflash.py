@@ -26,8 +26,8 @@ def fake_app(chip_id=9, min_rev=0, max_rev=99, project=b'demo', size=4096):
 
 def fake_table(*entries):
     data = b''
-    for label, ptype, subtype, offset, size in entries:
-        data += struct.pack('<HBBII16sI', 0x50AA, ptype, subtype, offset, size, label.encode(), 0)
+    for label, ptype, subtype, offset, size, *flags in entries:
+        data += struct.pack('<HBBII16sI', 0x50AA, ptype, subtype, offset, size, label.encode(), sum(flags))
     return data + b'\xeb\xeb' + b'\xff' * 30 + b'\xff' * 32
 
 
@@ -93,9 +93,9 @@ blob = b'junk' + b'ESP_CORE_DUMP_INFO\0\0' + struct.pack('<I', 2) + b'abcdef012\
 assert airflash.coredump_elf_sha(blob) == 'abcdef012' and airflash.coredump_elf_sha(b'nothing') == ''
 
 
-def fails(fn, *args):
+def fails(fn, *args, **kwargs):
     try:
-        fn(*args)
+        fn(*args, **kwargs)
     except airflash.Fail as e:
         return str(e)
     raise AssertionError('expected Fail')
@@ -115,7 +115,7 @@ TAMPERED = ('the image changed on the way: retry; if it keeps happening somethin
             'with uploads')
 OTHER_LAPTOP = ("%s was installed from another laptop (or with another token): copy that laptop's "
                 '~/.airflash/token here, or set AIRFLASH_TOKEN')
-NO_TOKEN = ('this laptop has no airflash token yet: install the updater from this laptop (idf.py flash in updater/) '
+NO_TOKEN = ('this laptop has no airflash token yet: install the board from this laptop (idf.py -p <port> airflash-install) '
             'or copy ~/.airflash/token from the laptop that did')
 
 env = {k: os.environ.get(k) for k in ('HOME', 'USERPROFILE', 'AIRFLASH_TOKEN')}
@@ -131,8 +131,8 @@ with tempfile.TemporaryDirectory() as home:
     assert airflash.load_token('c' * 32) == 'c' * 32  # --token beats env
     assert airflash.load_token('My-own_token!~') == 'My-own_token!~'  # any printable ASCII, not only hex
     assert airflash.load_token('x' * 63) == 'x' * 63
-    bad = ('the airflash token (--token, AIRFLASH_TOKEN or ~/.airflash/token) must be 1–63 printable characters '
-           'without spaces')
+    bad = ('the airflash token (--token, menuconfig → airflash → Pairing token, AIRFLASH_TOKEN or ~/.airflash/token) '
+           'must be 1–63 printable characters without spaces')
     assert fails(airflash.load_token, 'not a token') == bad and fails(airflash.load_token, 'x' * 64) == bad
     assert fails(airflash.load_token, 'café') == bad  # not ASCII
 for k, v in env.items():
@@ -280,7 +280,7 @@ with contextlib.redirect_stderr(err):
     board = airflash.Board('127.0.0.1', TOKEN, open_app, 3333)
     assert board.app_info() and board.app_info()
 assert err.getvalue() == ('warning: airflash-open has no airflash token: anyone on this network can flash it and '
-                          'read its logs (reinstall the updater over USB to set one)\n'), err.getvalue()
+                          'read its logs: run idf.py -p <port> airflash-install (USB) to set one\n'), err.getvalue()
 
 # remembered board: build/airflash.json, only in a built project, damaged file = nothing remembered
 with tempfile.TemporaryDirectory() as proj:
@@ -392,7 +392,8 @@ with tempfile.TemporaryDirectory() as proj:
     assert msg == ('airflash-9220 is not answering on 10.42.0.0/24. Check:\n'
                    '  - is the board powered?\n'
                    "  - is the router on, with 2.4 GHz enabled? (the ESP can't use 5 GHz)\n"
-                   '  - did the Wi-Fi name or password change? then reinstall the updater over USB with the new settings\n'
+                   '  - did the Wi-Fi name or password change? then set them in idf.py menuconfig → airflash → Wi-Fi '
+                   'and run idf.py -p <port> airflash-install (USB)\n'
                    'to see exactly why: plug in USB and run  idf.py -p <port> monitor'), msg
     assert str(airflash.not_found(argparse.Namespace(project=proj, host='10.42.0.9', subnet=NET))).startswith(
         '10.42.0.9 is not answering on 10.42.0.0/24.')
@@ -497,7 +498,151 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringI
     assert fails(wrong.upload, image) == OTHER_LAPTOP % '127.0.0.1'
     assert wrong.app_info() and fails(wrong.post, pp, '/run') == OTHER_LAPTOP % 'airflash-9220'  # /info named it
     assert fails(airflash.Board('127.0.0.1', '', pp, 3333).post, pp, '/run') == NO_TOKEN
+    wrong.drift = airflash.drift_note('0.0.9', '0.1.0')  # an older updater refusing: say it may be the old updater
+    assert fails(wrong.upload, image) == OTHER_LAPTOP % 'airflash-9220' + '\n' + wrong.drift
 airflash.UPDATER_PORT = 80
 assert len(PairedBoard.done) == 4 and not PairedBoard.nonces  # every nonce used once, refused ones too
+
+# compatibility: a partition problem says the layout has to change (USB install)
+FIX = ": the board's layout has to change — run idf.py -p <port> airflash-install (USB) once"
+with tempfile.TemporaryDirectory() as tmp:
+    proj = {'partition_table': write(tmp, 'pt.bin', fake_table(('fatfs', 1, 0x81, 0x110000, 0x10000),
+                                                                ('storage', 1, 0x82, 0x110000, 0x200000))),
+            'has_airflash': True}
+    problems, warnings = airflash.check_compatibility(dict(img, size=6 * 1024 * 1024), proj, BOARD)
+assert problems == ["app is 6.0 MB, the board's app slot holds 5.0 MB" + FIX,
+                    "app uses data partition 'fatfs' (64 KB), the board has none" + FIX], problems
+assert warnings == ["partition 'storage': app expects 2.0 MB, board has 1.0 MB" + FIX], warnings
+
+# the board's layout made from the app's partition table
+MB = 1024 * 1024
+
+
+def layout(*entries, flash=8, app=MB):
+    with tempfile.TemporaryDirectory() as tmp:
+        parts = airflash.read_partition_table(write(tmp, 'pt.bin', fake_table(*entries)))
+    return airflash.board_layout(parts, flash * MB, app)
+
+
+def rows(parts):
+    return [(p['label'], p['type'], p['subtype'], p['offset'], p['size']) for p in parts]
+
+
+SINGLE_APP_LARGE = (('nvs', 1, 2, 0x9000, 0x6000), ('phy_init', 1, 1, 0xF000, 0x1000), ('factory', 0, 0, 0x10000, 0x177000))
+OLD_8MB = [('nvs', 1, 2, 0x9000, 0x6000), ('otadata', 1, 0, 0xF000, 0x2000), ('phy_init', 1, 1, 0x11000, 0x1000),
+           ('upd_cfg', 1, 6, 0x12000, 0x4000), ('factory', 0, 0, 0x20000, 0x180000), ('ota_0', 0, 0x10, 0x1A0000, 0x550000),
+           ('storage', 1, 0x82, 0x6F0000, 0x100000), ('coredump', 1, 3, 0x7F0000, 0x10000)]  # the old fixed 8 MB CSV
+parts, csv = layout(*SINGLE_APP_LARGE)
+assert rows(parts) == OLD_8MB[:5] + [('ota_0', 0, 0x10, 0x1A0000, 0x650000), OLD_8MB[7]], rows(parts)  # no storage
+assert csv.splitlines()[2:] == ['nvs, data, nvs, 0x9000, 0x6000, ', 'otadata, data, ota, 0xf000, 0x2000, ',
+                                'phy_init, data, phy, 0x11000, 0x1000, ', 'upd_cfg, data, undefined, 0x12000, 0x4000, ',
+                                'factory, app, factory, 0x20000, 0x180000, ', 'ota_0, app, ota_0, 0x1a0000, 0x650000, ',
+                                'coredump, data, coredump, 0x7f0000, 0x10000, '], csv
+storage = ('storage', 1, 0x82, 0x110000, 0x100000)
+assert rows(layout(*SINGLE_APP_LARGE, storage)[0]) == OLD_8MB  # an app with storage: exactly the old layout
+# 16 MB, three data partitions (one custom subtype, one encrypted), the app's coredump/otadata/ota slots skipped
+parts, csv = layout(('nvs', 1, 2, 0x9000, 0x6000), ('otadata', 1, 0, 0xF000, 0x2000), ('ota_0', 0, 0x10, 0x20000, 0x200000),
+                    ('ota_1', 0, 0x11, 0x220000, 0x200000), storage, ('model', 1, 0x40, 0x520000, 0x1FF800),
+                    ('fatfs', 1, 0x81, 0x720000, 0x100000, 1), ('coredump', 1, 3, 0x820000, 0x10000), flash=16)
+assert rows(parts)[4:] == [('factory', 0, 0, 0x20000, 0x180000), ('ota_0', 0, 0x10, 0x1A0000, 0xA50000),
+                           ('storage', 1, 0x82, 0xBF0000, 0x100000), ('model', 1, 0x40, 0xCF0000, 0x200000),
+                           ('fatfs', 1, 0x81, 0xEF0000, 0x100000), ('coredump', 1, 3, 0xFF0000, 0x10000)], rows(parts)
+assert 'model, data, 0x40, 0xcf0000, 0x200000, \n' in csv and 'fatfs, data, fat, 0xef0000, 0x100000, encrypted\n' in csv
+# 4 MB: a 1 MB updater, and an app that doesn't fit next to it
+assert rows(layout(*SINGLE_APP_LARGE, flash=4)[0])[4:6] == [('factory', 0, 0, 0x20000, 0x100000),
+                                                            ('ota_0', 0, 0x10, 0x120000, 0x2D0000)]
+assert fails(layout, *SINGLE_APP_LARGE, flash=4, app=3 * MB) == (
+    "not enough flash for this app on 4 MB: 192 KB missing. After the updater (1.0 MB) and the app's data partitions "
+    '(0 KB) the app slot would be 2.8 MB; it must hold the app (3.0 MB) and be at least 1 MB')
+assert '1.0 MB missing' in fails(layout, *SINGLE_APP_LARGE, ('big', 1, 0x82, 0, 0x300000), flash=4)  # slot ≥ 1 MB
+assert "named 'upd_cfg'" in fails(layout, *SINGLE_APP_LARGE, ('upd_cfg', 1, 6, 0x200000, 0x4000))
+# an app nvs bigger than 0x6000 keeps its size; the rest moves up, the updater to the next 64 KB
+parts = layout(('nvs', 1, 2, 0x9000, 0x20000), ('factory', 0, 0, 0x30000, 0x100000))[0]
+assert rows(parts)[:5] == [('nvs', 1, 2, 0x9000, 0x20000), ('otadata', 1, 0, 0x29000, 0x2000),
+                           ('phy_init', 1, 1, 0x2B000, 0x1000), ('upd_cfg', 1, 6, 0x2C000, 0x4000),
+                           ('factory', 0, 0, 0x30000, 0x180000)], rows(parts)
+if os.environ.get('IDF_PATH'):  # ESP-IDF's own parser accepts the CSV and reads the same layout back
+    import subprocess, sys  # noqa: E401,E402
+    with tempfile.TemporaryDirectory() as tmp:
+        parts, csv = layout(*SINGLE_APP_LARGE, storage, ('fatfs', 1, 0x81, 0, 0x8000, 1), flash=16)
+        subprocess.check_call([sys.executable, os.path.join(os.environ['IDF_PATH'], 'components', 'partition_table',
+                               'gen_esp32part.py'), '-q', write(tmp, 'p.csv', csv.encode()), os.path.join(tmp, 'p.bin')])
+        back = airflash.read_partition_table(os.path.join(tmp, 'p.bin'))
+    assert back == parts and back[-2]['flags'] == 1, back
+
+# what the install warns about before flashing: data partitions on the board that move or change size
+new = layout(*SINGLE_APP_LARGE)[0]
+board = [airflash.part(*r) for r in OLD_8MB]
+assert airflash.layout_changes(board, new) == []  # same nvs: the app's settings survive; old storage: unused now
+assert airflash.layout_changes([], new) == []  # blank board
+plain_app = [airflash.part(*r) for r in SINGLE_APP_LARGE]  # flashed with a plain ESP-IDF app: phy_init moves, harmless
+assert airflash.layout_changes(plain_app, new) == []
+assert airflash.layout_changes(board, layout(('nvs', 1, 2, 0x9000, 0x10000), storage)[0]) == ['nvs']
+assert airflash.layout_changes(board, layout(*SINGLE_APP_LARGE, ('storage', 1, 0x82, 0, 0x200000))[0]) == ['storage']
+# a data partition the new layout drops is lost too (its space is reused); phy_init/otadata/coredump don't count
+assert airflash.layout_drops(board, layout(*SINGLE_APP_LARGE)[0]) == ['storage']
+assert airflash.layout_drops(board, layout(*SINGLE_APP_LARGE, ('storage', 1, 0x82, 0, 0x100000))[0]) == []
+
+# sdkconfig.airflash: the app's menuconfig as the updater's settings, as Kconfig strings
+cfg = {'IDF_TARGET': 'esp32s3', 'ESPTOOLPY_FLASHSIZE': '8MB', 'AIRFLASH_WIFI_SSID': 'my "home" \\ net',
+       'AIRFLASH_WIFI_PASSWORD': 'p\\"w', 'AIRFLASH_PAIRING_TOKEN': '', 'AIRFLASH_HOSTNAME': 'cam'}
+assert airflash.updater_sdkconfig(cfg, *airflash.wifi_for_updater(cfg)[:2]) == (
+                                           'CONFIG_IDF_TARGET="esp32s3"\nCONFIG_ESPTOOLPY_FLASHSIZE_8MB=y\n'
+                                           'CONFIG_UPD_WIFI_SSID="my \\"home\\" \\\\ net"\n'
+                                           'CONFIG_UPD_WIFI_PASSWORD="p\\\\\\"w"\nCONFIG_UPD_TOKEN=""\n'
+                                           'CONFIG_UPD_HOSTNAME="cam"\n')
+assert 'CONFIG_UPD_HOSTNAME=""' in airflash.updater_sdkconfig(dict(cfg, AIRFLASH_HOSTNAME=None), 'n', '')  # = airflash-XXXX
+
+# Wi-Fi for the updater: the app's own settings first (typed once), else menuconfig → airflash, else none
+assert airflash.wifi_for_updater(cfg) == ('my "home" \\ net', 'p\\"w', 'CONFIG_AIRFLASH_WIFI_SSID')
+app = dict(cfg, EXAMPLE_WIFI_SSID='lab', EXAMPLE_WIFI_PASSWORD='pw1')
+assert airflash.wifi_for_updater(app) == ('lab', 'pw1', 'CONFIG_EXAMPLE_WIFI_SSID')
+assert airflash.wifi_for_updater({'ESP_WIFI_SSID': 'st', 'ESP_WIFI_PASSWORD': 'x'}) == ('st', 'x', 'CONFIG_ESP_WIFI_SSID')
+assert airflash.wifi_for_updater({'WIFI_SSID': 'w'}) == ('w', '', 'CONFIG_WIFI_SSID')  # open network
+assert airflash.wifi_for_updater({'EXAMPLE_WIFI_SSID': '', 'AIRFLASH_WIFI_SSID': ''}) is None
+
+# the installed updater's USB console → on Wi-Fi (ip, name), Wi-Fi trouble (Fail), or can't tell (None)
+READY = '\x1b[0;32mI (5120) updater: ready at http://10.42.0.7 (http://airflash-9220.local)\x1b[0m'
+BAD = "\x1b[0;33mW (2100) updater: Wi-Fi 'home': wrong password? (reason 15)\x1b[0m"
+STILL = 'W (31000) updater: still not connected after 30 s: if the Wi-Fi name or password changed, ...'
+WIFI_FAIL = ("the board can't join Wi-Fi 'home': wrong password? (reason 15). Fix the Wi-Fi settings in idf.py "
+             'menuconfig (CONFIG_AIRFLASH_WIFI_SSID) and run idf.py -p /dev/cu.usbmodem1 airflash-install again')
+
+
+def watch(*lines):
+    return airflash.watch_console(iter(lines), '/dev/cu.usbmodem1', 'home')
+
+
+assert airflash.console_event(BAD) == ('wifi', 'home', 'wrong password?', 15)
+assert watch((0, 'I (300) updater: updater 0.1.0 running because: no app'), (1, None), (4, READY)) == \
+    ('10.42.0.7', 'airflash-9220')
+assert watch((2, BAD), (5, BAD), (9, READY)) == ('10.42.0.7', 'airflash-9220')  # first tries fail (PMF routers): fine
+assert fails(watch, (2, BAD), (20, None), (32, None)) == WIFI_FAIL  # 30 s of only failures
+assert fails(watch, (2, BAD), (25, STILL)) == WIFI_FAIL  # the updater's own 30 s
+assert fails(watch, (25, STILL)).startswith("the board can't join Wi-Fi 'home'. Fix the Wi-Fi")  # its failures missed
+assert fails(watch, (1, 'E (400) updater: no Wi-Fi set: idf.py menuconfig → airflash, ...')) == airflash.NO_WIFI
+assert watch((1, 'boot'), (16, None)) is None  # nothing about Wi-Fi: joined before we listened, look on the network
+assert watch((1, 'boot')) is None  # the port went away
+assert airflash.NO_WIFI == ("this app has no Wi-Fi settings airflash can use: set them in idf.py menuconfig → "
+                            "airflash → Wi-Fi name and password (2.4 GHz)")
+
+# an updater older than this component: noted once per command
+assert airflash.version_tuple('0.10.0') > airflash.version_tuple('0.9.1') and airflash.COMPONENT_VERSION
+assert airflash.drift_note('0.1.0', '0.1.0') is None and airflash.drift_note('0.2', '0.1.0') is None
+assert airflash.drift_note('0.0.9', '0.1.0') == ("note: this board's updater is 0.0.9, your airflash component is 0.1.0: "
+                                                  'update it over USB with idf.py -p <port> airflash-install')
+FakeUpdater.routes['/info'] = b'{"updater":{"version":"0.0.1","running_because":"no_app"},"app":{},"auth":true}'
+airflash.UPDATER_PORT, err = fake.server_address[1], io.StringIO()
+with contextlib.redirect_stderr(err):
+    board = airflash.Board('127.0.0.1', '', missing, 3333)
+    assert board.updater_info() and board.updater_info() and board.drift.startswith("note: this board's updater is 0.0.1")
+airflash.UPDATER_PORT = 80
+assert err.getvalue().count('note:') == 1, err.getvalue()
+
+# idf.py airflash-flash goes over Wi-Fi: a -p typed on the command line (not ESPPORT's) only gets a note
+import idf_ext  # noqa: E402
+assert idf_ext.port_given(['-p', '/dev/x', 'airflash-flash']) and idf_ext.port_given(['airflash-flash', '--port', 'COM5'])
+assert idf_ext.port_given(['--port=COM5', 'airflash-flash']) and idf_ext.port_given(['-pCOM5', 'airflash-flash'])
+assert not idf_ext.port_given(['airflash-flash']) and not idf_ext.port_given(['--airflash-host', 'x', 'airflash-flash'])
 
 print('ok')

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """airflash laptop tool: flash and monitor an ESP over Wi-Fi (airflash updater + airflash component).
 
+  python airflash.py install  <project> --port <port> [--force] once per board, over USB: the updater (menuconfig's
+                                                                 Wi-Fi, a flash layout made for the app), then `flash`
   python airflash.py flash    <project> [--no-build] [--force]   build, check, hand over, upload
   python airflash.py monitor  <project>                          idf.py monitor over Wi-Fi (crash decoding)
   python airflash.py logs                                        plain log stream (no ESP-IDF needed)
@@ -12,13 +14,15 @@
 Board address: --host <ip> or env AIRFLASH_HOST; else the board remembered in <project>/build/airflash.json
 (re-found by its MAC if its IP changed, never swapped for another board); else (nothing remembered yet) the only
 board on the network.
-Pairing: every board has a token, set when its updater is installed and saved on that laptop in ~/.airflash/token.
-Requests prove the token by signing a fresh nonce from the board, so it never crosses the network.
-Another laptop: copy ~/.airflash/token, or --token / AIRFLASH_TOKEN.
-Standard library only: it runs on the Python that ESP-IDF installs.
+Pairing: every board has a token, set by the USB install: menuconfig → airflash → Pairing token, else the laptop's
+~/.airflash/token (created by its first install). Requests prove the token by signing a fresh nonce from the board,
+so it never crosses the network. Another laptop: copy ~/.airflash/token, or --token / AIRFLASH_TOKEN.
+Standard library only (plus pyserial for `install`, which ESP-IDF's Python has): it runs on the Python that ESP-IDF
+installs.
 """
 import argparse
 import concurrent.futures
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -36,6 +40,7 @@ import time
 from pathlib import Path
 
 UPDATER_PORT = 80
+MB = 1024 * 1024
 CHIP_NAMES = {0: 'esp32', 2: 'esp32s2', 5: 'esp32c3', 9: 'esp32s3', 12: 'esp32c2', 13: 'esp32c6',
               16: 'esp32h2', 18: 'esp32p4', 20: 'esp32c61', 23: 'esp32c5'}
 
@@ -54,6 +59,31 @@ def rev(r):
 
 def chip_name(chip_id):
     return CHIP_NAMES.get(chip_id, f'chip id {chip_id}')
+
+
+def component_version():
+    """This airflash component's version (its idf_component.yml, the folder above tool/), None if unknown."""
+    try:
+        text = (Path(__file__).resolve().parent.parent / 'idf_component.yml').read_text()
+    except OSError:
+        return None
+    m = re.search(r'^version:\s*["\']?([^"\'\s]+)', text, re.M)
+    return m[1] if m else None
+
+
+COMPONENT_VERSION = component_version()
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r'\d+', v or ''))
+
+
+def drift_note(board, component):
+    """The note for a board whose updater is older than this component (installed with an older one), else None."""
+    if board and component and version_tuple(board) < version_tuple(component):
+        return (f"note: this board's updater is {board}, your airflash component is {component}: "
+                'update it over USB with idf.py -p <port> airflash-install')
+    return None
 
 
 # ---------- reading ESP-IDF build output ----------
@@ -76,17 +106,27 @@ def read_app_image(path):
 
 
 def read_partition_table(path):
-    """32-byte entries: magic aa 50, type, subtype, offset, size, 16-byte label (then an MD5 entry, then 0xFF)."""
+    """32-byte entries: magic aa 50, type, subtype, offset, size, 16-byte label, flags (then an MD5 entry, then 0xFF).
+    [] = no table (e.g. blank flash)."""
     with open(path, 'rb') as f:
         data = f.read()
     parts = []
     for off in range(0, len(data) - 31, 32):
-        magic, ptype, subtype, offset, size, label = struct.unpack_from('<HBBII16s', data, off)
+        magic, ptype, subtype, offset, size, label, flags = struct.unpack_from('<HBBII16sI', data, off)
         if magic != 0x50AA:  # bytes aa 50, little-endian
             break
-        parts.append({'label': label.split(b'\0')[0].decode(), 'type': ptype, 'subtype': subtype,
-                      'offset': offset, 'size': size})
+        parts.append({'label': label.split(b'\0')[0].decode(errors='replace'), 'type': ptype, 'subtype': subtype,
+                      'offset': offset, 'size': size, 'flags': flags})
     return parts
+
+
+def app_config(project_dir):
+    """The app's menuconfig as build/config/sdkconfig.json has it, or None (not built, or unreadable)."""
+    try:
+        with open(os.path.join(project_dir, 'build', 'config', 'sdkconfig.json')) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def read_project(project_dir):
@@ -99,13 +139,11 @@ def read_project(project_dir):
     except FileNotFoundError:
         raise Fail(f'no build found in {project_dir} (build it first, or drop --no-build)')
     pt = flasher.get('partition-table', {}).get('file')
-    try:
-        with open(os.path.join(build, 'config', 'sdkconfig.json')) as f:
-            cfg = json.load(f)
-    except (OSError, ValueError):
-        cfg = None  # unknown
+    cfg = app_config(project_dir)  # None = unknown
     pt_offset = (cfg or {}).get('PARTITION_TABLE_OFFSET')  # an int, or a "0x8000" string
     return {
+        'build_dir': desc['build_dir'],
+        'config': cfg or {},
         'app_bin': os.path.join(desc['build_dir'], desc['app_bin']),
         'elf': os.path.join(desc['build_dir'], desc['app_elf']),
         'partition_table': os.path.join(desc['build_dir'], pt) if pt else None,
@@ -116,6 +154,9 @@ def read_project(project_dir):
     }
 
 
+LAYOUT_FIX = ": the board's layout has to change — run idf.py -p <port> airflash-install (USB) once"
+
+
 def check_compatibility(img, proj, board):
     """Everything that would make the app fail on this board. Returns (blocking problems, warnings)."""
     problems, warnings = [], []
@@ -123,7 +164,7 @@ def check_compatibility(img, proj, board):
     if img['chip_id'] != chip['image_chip_id']:
         problems.append(f"app is built for {chip_name(img['chip_id'])}, the board is {chip['target']}")
     if img['size'] > slot['slot_size']:
-        problems.append(f"app is {kb(img['size'])}, the board's app slot holds {kb(slot['slot_size'])}")
+        problems.append(f"app is {kb(img['size'])}, the board's app slot holds {kb(slot['slot_size'])}" + LAYOUT_FIX)
     if not img['min_rev'] <= chip['revision'] <= img['max_rev']:
         problems.append(f"app supports chip {rev(img['min_rev'])}..{rev(img['max_rev'])}, "
                         f"the board is {rev(chip['revision'])}")
@@ -138,9 +179,11 @@ def check_compatibility(img, proj, board):
                 continue
             b = on_board.get(p['label'])
             if b is None:
-                problems.append(f"app uses data partition '{p['label']}' ({kb(p['size'])}), the board has none")
+                problems.append(f"app uses data partition '{p['label']}' ({kb(p['size'])}), the board has none"
+                                + LAYOUT_FIX)
             elif b['size'] < p['size']:
-                warnings.append(f"partition '{p['label']}': app expects {kb(p['size'])}, board has {kb(b['size'])}")
+                warnings.append(f"partition '{p['label']}': app expects {kb(p['size'])}, board has {kb(b['size'])}"
+                                + LAYOUT_FIX)
             elif b['subtype'] != p['subtype']:
                 warnings.append(f"partition '{p['label']}': different type (app {p['subtype']:#x}, board {b['subtype']:#x})")
     if not proj['has_airflash']:
@@ -249,8 +292,8 @@ def rollback_message(raw):
 # ---------- pairing ----------
 
 def load_token(arg=''):
-    """The pairing token: --token, else AIRFLASH_TOKEN, else ~/.airflash/token (saved when the updater was installed
-    from this laptop), else '' (enough for a board without a token)."""
+    """The pairing token: arg (--token, else the app's menuconfig one), else AIRFLASH_TOKEN, else ~/.airflash/token
+    (saved by the first USB install from this laptop), else '' (enough for a board without a token)."""
     token = arg or os.environ.get('AIRFLASH_TOKEN', '')
     if not token:
         try:
@@ -260,8 +303,8 @@ def load_token(arg=''):
     token = token.strip()
     # printable ASCII 0x21-0x7e, as the updater accepts: a typo would otherwise look like "another laptop"
     if token and not re.fullmatch('[!-~]{1,63}', token):
-        raise Fail('the airflash token (--token, AIRFLASH_TOKEN or ~/.airflash/token) must be 1–63 printable '
-                   'characters without spaces')
+        raise Fail('the airflash token (--token, menuconfig → airflash → Pairing token, AIRFLASH_TOKEN or '
+                   '~/.airflash/token) must be 1–63 printable characters without spaces')
     return token
 
 
@@ -280,8 +323,8 @@ def auth_value(token, nonce, method, path, body_sha=None):
 def not_paired(name, token):
     """The board refused us (HTTP 401, or airflash-denied on the log stream)."""
     if not token:
-        return Fail('this laptop has no airflash token yet: install the updater from this laptop '
-                    '(idf.py flash in updater/) or copy ~/.airflash/token from the laptop that did')
+        return Fail('this laptop has no airflash token yet: install the board from this laptop '
+                    '(idf.py -p <port> airflash-install) or copy ~/.airflash/token from the laptop that did')
     return Fail(f"{name} was installed from another laptop (or with another token): copy that laptop's "
                 f'~/.airflash/token here, or set AIRFLASH_TOKEN')
 
@@ -294,8 +337,8 @@ def open_warning(host, name=None):
     if host in WARNED:
         return None
     WARNED.add(host)
-    return (f'warning: {name or host} has no airflash token: anyone on this network can flash it and read its logs '
-            f'(reinstall the updater over USB to set one)')
+    return (f'warning: {name or host} has no airflash token: anyone on this network can flash it and read its logs'
+            f': run idf.py -p <port> airflash-install (USB) to set one')
 
 
 # ---------- log stream with resume ----------
@@ -393,6 +436,7 @@ class Board:
         self.host, self.token, self.app_port, self.log_port = host, token, app_port, log_port
         self.name = host  # until /info tells its name: for messages
         self.mac = mac  # the board we mean, if known: another one that got its old IP doesn't count as it
+        self.drift = None  # the note when its updater is older than this component
 
     def request(self, method, port, path, timeout=3, auth=True):
         headers = self.auth_header(method, port, path) if auth else {}
@@ -438,7 +482,13 @@ class Board:
 
     def updater_info(self):
         j = self._json(UPDATER_PORT, '/info')
-        return j if j and 'updater' in j else None
+        if not (j and 'updater' in j):
+            return None
+        self.drift = drift_note(j['updater'].get('version'), COMPONENT_VERSION)
+        if self.drift and self.drift not in WARNED:  # once per command, like the open-board warning
+            WARNED.add(self.drift)
+            print(self.drift, file=sys.stderr)
+        return j
 
     def who(self, wait):
         """App and updater share the IP, so ask both. Keep asking while the board (re)joins Wi-Fi. Ask often:
@@ -496,13 +546,18 @@ class Board:
         r = conn.getresponse()
         body = r.read().decode(errors='replace').strip()
         conn.close()
+        if r.status == 200:
+            return
         if r.status == 401:
-            raise not_paired(self.name, self.token)
-        if r.status == 400 and "doesn't match its signature" in body:  # the bytes it got aren't the ones we hashed
-            raise Fail('the image changed on the way: retry; if it keeps happening something on the network is '
+            err = not_paired(self.name, self.token)
+        elif r.status == 400 and "doesn't match its signature" in body:  # the bytes it got aren't the ones we hashed
+            err = Fail('the image changed on the way: retry; if it keeps happening something on the network is '
                        'tampering with uploads')
-        if r.status != 200:
-            raise Fail(f'the updater refused the image: {body}')
+        else:
+            err = Fail(f'the updater refused the image: {body}')
+        if self.drift and r.status in (400, 401):  # an older updater may not speak this tool's upload protocol
+            err = Fail(f'{err}\n{self.drift}')
+        raise err
 
 
 def board_from(a):
@@ -520,7 +575,8 @@ def not_found(a):
     return Fail(f'{name or a.host} is not answering on {where}. Check:\n'
                 f'  - is the board powered?\n'
                 f"  - is the router on, with 2.4 GHz enabled? (the ESP can't use 5 GHz)\n"
-                f'  - did the Wi-Fi name or password change? then reinstall the updater over USB with the new settings\n'
+                f'  - did the Wi-Fi name or password change? then set them in idf.py menuconfig → airflash → Wi-Fi '
+                f'and run idf.py -p <port> airflash-install (USB)\n'
                 f'to see exactly why: plug in USB and run  idf.py -p <port> monitor')
 
 
@@ -721,9 +777,207 @@ def resolve(a):
         remember(a.project, board)
 
 
+# ---------- one-time USB install ----------
+
+DATA_SUBTYPES = {0: 'ota', 1: 'phy', 2: 'nvs', 3: 'coredump', 4: 'nvs_keys', 5: 'efuse', 6: 'undefined',
+                 0x80: 'esphttpd', 0x81: 'fat', 0x82: 'spiffs', 0x83: 'littlefs'}  # gen_esp32part.py's names
+NO_WIFI = ("this app has no Wi-Fi settings airflash can use: set them in idf.py menuconfig → airflash → "
+           "Wi-Fi name and password (2.4 GHz)")
+
+# Where apps usually keep their Wi-Fi in menuconfig: ESP-IDF's example_connect, ESP-IDF's station example, common
+# hand-made names. The updater joins the same network as the app, so the user types it once.
+APP_WIFI = (('EXAMPLE_WIFI_SSID', 'EXAMPLE_WIFI_PASSWORD'), ('ESP_WIFI_SSID', 'ESP_WIFI_PASSWORD'),
+            ('WIFI_SSID', 'WIFI_PASSWORD'))
+
+
+def wifi_for_updater(cfg):
+    """(ssid, password, where it came from) for the updater: the app's own Wi-Fi settings if it has them, else
+    menuconfig → airflash → Wi-Fi; or None."""
+    for ssid_key, pw_key in APP_WIFI + (('AIRFLASH_WIFI_SSID', 'AIRFLASH_WIFI_PASSWORD'),):
+        if cfg.get(ssid_key):
+            return cfg[ssid_key], cfg.get(pw_key) or '', 'CONFIG_' + ssid_key
+    return None
+
+
+def align(n, to=0x1000):
+    return -(-n // to) * to
+
+
+def part(label, ptype, subtype, offset, size, flags=0):
+    return {'label': label, 'type': ptype, 'subtype': subtype, 'offset': offset, 'size': size, 'flags': flags}
+
+
+def end(p):
+    return p['offset'] + p['size']
+
+
+def board_layout(app_parts, flash_size, app_size):
+    """The board's flash layout for an app → (partitions, partition CSV). Fixed start: nvs (the app's size), otadata,
+    phy_init, upd_cfg (the updater's settings), factory = the updater. Fixed end: coredump. In between the app's own
+    data partitions (same order, sizes, flags) and before them ota_0, the app slot, with all the space left."""
+    if any(p['label'] == 'upd_cfg' for p in app_parts):
+        raise Fail("the app's partition table has a partition named 'upd_cfg': airflash keeps the updater's settings "
+                   'under that name, rename yours')
+    nvs = next((p for p in app_parts if p['label'] == 'nvs'), None)  # same place and size: the app's settings survive
+    parts = [part('nvs', 1, 2, 0x9000, align(nvs['size']) if nvs else 0x6000, nvs.get('flags', 0) if nvs else 0)]
+    for label, subtype, size in (('otadata', 0, 0x2000), ('phy_init', 1, 0x1000), ('upd_cfg', 6, 0x4000)):
+        parts.append(part(label, 1, subtype, end(parts[-1]), size))
+    factory = part('factory', 0, 0, align(end(parts[-1]), 0x10000), MB if flash_size <= 4 * MB else 0x180000)
+    coredump = part('coredump', 1, 3, flash_size - 0x10000, 0x10000)
+    # the app's app slots, otadata, phy_init and coredump are the board's own now
+    data = [p for p in app_parts if p['type'] == 1 and p['label'] != 'nvs' and p['subtype'] not in (0, 1, 3)]
+    off = coredump['offset'] - sum(align(p['size']) for p in data)
+    slot, need = max(off - end(factory), 0), max(app_size, MB)
+    if slot < need:  # also when the data partitions alone don't fit
+        raise Fail(f"not enough flash for this app on {flash_size // MB} MB: {kb(need - slot)} missing. After the "
+                   f"updater ({kb(factory['size'])}) and the app's data partitions "
+                   f"({kb(coredump['offset'] - off)}) the app slot would be {kb(slot)}; it must hold the app "
+                   f'({kb(app_size)}) and be at least 1 MB')
+    parts += [factory, part('ota_0', 0, 0x10, end(factory), slot)]
+    for p in data:
+        parts.append(part(p['label'], 1, p['subtype'], off, align(p['size']), p.get('flags', 0)))
+        off += align(p['size'])
+    parts.append(coredump)
+    rows = ["# airflash board layout, made from the app's partition table by `airflash.py install`: don't edit",
+            '# Name, Type, SubType, Offset, Size, Flags']
+    for p in parts:
+        app = p['type'] == 0
+        sub = ({0: 'factory', 0x10: 'ota_0'} if app else DATA_SUBTYPES).get(p['subtype'], hex(p['subtype']))
+        flags = ':'.join(f for bit, f in ((1, 'encrypted'), (2, 'readonly')) if p['flags'] & bit)
+        rows.append(f"{p['label']}, {'app' if app else 'data'}, {sub}, {p['offset']:#x}, {p['size']:#x}, {flags}")
+    return parts, '\n'.join(rows) + '\n'
+
+
+def layout_changes(old, new):
+    """Data partitions on the board (old table) that the new layout moves or resizes: their data is lost.
+    Not otadata/upd_cfg (the install rewrites them) nor phy_init/coredump (no data worth asking about)."""
+    now = {p['label']: p for p in new}
+    return [p['label'] for p in old if p['type'] == 1 and p['label'] in now and p['label'] != 'upd_cfg'
+            and p['subtype'] not in (0, 1, 3) and (now[p['label']]['offset'], now[p['label']]['size']) !=
+            (p['offset'], p['size'])]
+
+
+def layout_drops(old, new):
+    """Data partitions on the board that the new layout doesn't have any more: their space is reused."""
+    now = {p['label'] for p in new}
+    return [p['label'] for p in old if p['type'] == 1 and p['label'] not in now and p['subtype'] not in (0, 1, 3)]
+
+
+def kconfig_str(v):
+    return '"' + str(v).replace('\\', '\\\\').replace('"', '\\"') + '"'  # as kconfiglib reads it back
+
+
+def updater_sdkconfig(cfg, ssid, password):
+    """sdkconfig.airflash: the app's menuconfig (sdkconfig.json) → the updater's, applied after its defaults."""
+    lines = [f"CONFIG_IDF_TARGET={kconfig_str(cfg['IDF_TARGET'])}",
+             f"CONFIG_ESPTOOLPY_FLASHSIZE_{cfg['ESPTOOLPY_FLASHSIZE']}=y",
+             f'CONFIG_UPD_WIFI_SSID={kconfig_str(ssid)}', f'CONFIG_UPD_WIFI_PASSWORD={kconfig_str(password)}']
+    for upd, app in (('UPD_TOKEN', 'AIRFLASH_PAIRING_TOKEN'), ('UPD_HOSTNAME', 'AIRFLASH_HOSTNAME')):
+        lines.append(f'CONFIG_{upd}={kconfig_str(cfg.get(app) or "")}')  # same name in the app and the updater
+    return '\n'.join(lines) + '\n'
+
+
+def console_event(line):
+    """One line of the updater's USB console → ('ready', ip, name), ('wifi', ssid, hint, reason), ('still',),
+    ('nowifi',) or None."""
+    line = re.sub(r'\x1b\[[0-9;]*m', '', line)  # ESP-IDF's log colors
+    m = re.search(r'updater: ready at http://(\S+) \(http://(\S+)\.local\)', line)
+    if m:
+        return 'ready', m[1], m[2]
+    m = re.search(r"updater: Wi-Fi '(.*)': (.*) \(reason (\d+)\)", line)
+    if m:
+        return 'wifi', m[1], m[2], int(m[3])
+    if 'updater: still not connected after 30 s' in line:
+        return ('still',)
+    return ('nowifi',) if 'updater: no Wi-Fi set' in line else None
+
+
+def watch_console(lines, port, ssid, wait=60, quiet=15, source='CONFIG_AIRFLASH_WIFI_SSID'):
+    """The just-installed updater's console, as (seconds since the install, line or None) → (ip, name) once it's on
+    Wi-Fi, None = can't tell (look for it on the network instead). Fails when it can't join the Wi-Fi.
+    No Wi-Fi line at all for `quiet` s: we likely missed "ready" (it joined before the port was open)."""
+    failing, last = None, None
+    for t, line in lines:
+        ev = console_event(line) if line else None
+        kind = ev and ev[0]
+        if kind == 'ready':
+            return ev[1], ev[2]
+        if kind == 'nowifi':
+            raise Fail(NO_WIFI)
+        if kind == 'wifi':
+            failing, last = t if failing is None else failing, ev
+        # not on the first failure: routers with protected management frames refuse the first tries after a reset
+        if kind == 'still' or (failing is not None and t - failing >= 30):
+            why = f"'{last[1]}': {last[2]} (reason {last[3]})" if last else f"'{ssid}'"
+            raise Fail(f"the board can't join Wi-Fi {why}. Fix the Wi-Fi settings in idf.py menuconfig "
+                       f'({source}) and run idf.py -p {port} airflash-install again')
+        if t >= wait or (failing is None and t >= quiet):
+            return None
+    return None
+
+
+def console_lines(port, gap=3):
+    """(seconds since the call, line or None ~5x a second) from the board's USB console, opened without resetting
+    the chip. Ends when the port is gone for `gap` s (the S3's native USB port vanishes for a moment at reset)."""
+    try:
+        import serial  # pyserial: always in ESP-IDF's Python (esptool needs it), not in every Python
+    except ImportError:
+        raise Fail('pyserial is missing: run this from an ESP-IDF terminal (export.sh), its Python has it')
+    start, gone, s, buf = time.time(), None, None, b''
+    try:
+        while True:
+            t = time.time() - start
+            if s is None:
+                try:
+                    p = serial.Serial()
+                    p.port, p.baudrate, p.timeout = port, 115200, 0.2
+                    p.dtr = p.rts = True  # what the OS sets when it opens the port anyway: no edge
+                    p.open()
+                    s, gone = p, None
+                    with contextlib.suppress(OSError):  # no modem lines (e.g. a pty), as pyserial's open() allows
+                        p.rts = False  # RTS first, as idf.py monitor does: RTS on with DTR off resets the chip
+                        p.dtr = False
+                except (serial.SerialException, OSError):
+                    gone = gone or time.time()
+                    if time.time() - gone > gap:
+                        return
+                    time.sleep(0.2)
+                    yield t, None
+                    continue
+            try:
+                buf += s.read(512)
+            except (serial.SerialException, OSError):
+                s.close()
+                s, gone = None, time.time()
+                continue
+            *done, buf = buf.split(b'\n')
+            for line in done:
+                yield t, line.decode(errors='replace').rstrip('\r')
+            if not done:
+                yield t, None
+    finally:
+        if s:
+            s.close()
+
+
+def find_by_mac(a, mac, ssid, port, wait=60):
+    """The fallback when the console can't tell: the board on the network, by its MAC (mDNS, at the end a scan)."""
+    print("looking for it on this laptop's network...")
+    end_at = time.time() + wait
+    while True:
+        last = time.time() > end_at
+        for b in find_boards(a, scan_all=last)[1]:
+            if mac and b['mac'] == mac:
+                return b
+        if last:
+            raise Fail(f"the updater is installed but didn't show up on the network within {wait} s (is this laptop "
+                       f"on Wi-Fi '{ssid}'?): see the board's log with idf.py -p {port} monitor")
+
+
 # ---------- commands ----------
 
 def cmd_flash(a):
+    """→ the new app's /info once it runs, else None."""
     if not a.no_build:
         idf_py(['build'], a.project)
     proj = read_project(a.project)
@@ -770,7 +1024,7 @@ def cmd_flash(a):
     # a new app that isn't on the network by its deadline rolls back: the updater answers only after that + its
     # own reboot and Wi-Fi join (a router with protected management frames makes the rejoin take several seconds)
     deadline = proj['rollback_timeout']
-    wait_for_new_app(board, deadline + 40 if deadline else 60)
+    return wait_for_new_app(board, deadline + 40 if deadline else 60)
 
 
 def wait_for_new_app(board, wait=60):
@@ -783,7 +1037,7 @@ def wait_for_new_app(board, wait=60):
             confirm_by = confirm_by or time.time() + 10
             if info['state'] != 'pending_verify' or time.time() > confirm_by:
                 print(f"done: {info['project']} {info['version']} is running ({info['state']})")
-                return
+                return info
             time.sleep(1)
             continue
         # right after the upload the updater still answers for a moment before it reboots: only an updater that
@@ -804,6 +1058,102 @@ def wait_for_new_app(board, wait=60):
         if status != 200:
             raw = b''  # there is a dump, we just couldn't read it: still say it crashed
     raise Fail(rollback_message(raw))
+
+
+def cmd_install(a):
+    """Once per board, over USB: the updater with the app's menuconfig Wi-Fi and a flash layout made for the app,
+    then the app itself over Wi-Fi, as every later `flash` does."""
+    proj, port = read_project(a.project), a.port
+    cfg = proj['config']
+    wifi = wifi_for_updater(cfg)
+    if not wifi:
+        raise Fail(NO_WIFI)
+    ssid, password, source = wifi
+    print(f"Wi-Fi for the board: '{ssid}' (from your app's {source})")
+    target = cfg.get('IDF_TARGET')
+    if target != 'esp32s3':
+        raise Fail(f'airflash runs on esp32s3 only (the only chip it is tested on), this app is built for {target}')
+    size = re.fullmatch(r'(\d+)MB', cfg.get('ESPTOOLPY_FLASHSIZE') or '')
+    if not (proj['partition_table'] and os.path.exists(proj['partition_table'])):
+        raise Fail(f'no partition table in the build of {a.project}: idf.py build first')
+    if proj.get('partition_table_offset') not in (None, 0x8000):  # refuse before touching the board, not after
+        raise Fail(f"the app expects its partition table at {proj['partition_table_offset']:#x}, the board's is at "
+                   f'0x8000: menuconfig → Partition Table → Offset of partition table → 0x8000')
+
+    # the board itself: its MAC (to find it on the network), its real flash size (apps often keep ESP-IDF's 2 MB
+    # default; on the board the updater's bootloader decides the size) and its layout (to warn before data is lost)
+    work = os.path.join(proj['build_dir'], 'airflash_updater')
+    os.makedirs(work, exist_ok=True)
+    old_table = os.path.join(work, 'board-partition-table.bin')
+
+    def esptool(*cmd):
+        r = subprocess.run([sys.executable, '-m', 'esptool', '--chip', target, '-p', port] + list(cmd),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        if r.returncode:
+            tail = '\n'.join('  ' + line for line in r.stdout.strip().splitlines()[-6:])
+            raise Fail(f"can't read the board on {port} (esptool):\n{tail}")
+        return r.stdout
+
+    print(f"reading the board over USB ({port})...")
+    ident = esptool('flash_id')
+    mac = re.search(r'MAC:\s*((?:[0-9a-f]{2}:){5}[0-9a-f]{2})', ident, re.I)
+    mac = mac[1].lower() if mac else None
+    detected = re.search(r'Detected flash size:\s*(\d+)MB', ident)
+    app_mb = int(size[1]) if size else None
+    flash_mb = int(detected[1]) if detected else app_mb
+    if not flash_mb:
+        raise Fail(f"can't tell the board's flash size: set it in menuconfig → Serial flasher config → Flash size")
+    if app_mb and app_mb != flash_mb:
+        print(f"flash: the board has {flash_mb} MB (your app is set to {app_mb} MB; the board's size is used)")
+    esptool('read_flash', '0x8000', '0xC00', old_table)
+    new, csv = board_layout(read_partition_table(proj['partition_table']), flash_mb * MB,
+                            os.path.getsize(proj['app_bin']))
+    board = read_partition_table(old_table)  # blank board: no table, nothing lost
+    lost = layout_changes(board, new) + layout_drops(board, new)
+    for label in layout_changes(board, new):
+        print(f'{label} moves or changes size: its data will be erased')
+    for label in layout_drops(board, new):
+        print(f"{label} isn't in your app's partition table any more: its data will be erased")
+    if lost:
+        if not sys.stdin.isatty():
+            raise Fail(f'not installed: confirming that needs a terminal, run idf.py -p {port} airflash-install in one')
+        if input('continue? [y/N] ').strip().lower() not in ('y', 'yes'):
+            raise Fail('not installed: nothing on the board was changed')
+
+    # build the updater from this component's copy, with the app's settings and layout, in the app's build dir
+    src = Path(__file__).resolve().parent.parent / 'updater'
+    if not (src / 'CMakeLists.txt').exists():
+        raise Fail(f'the airflash component has no updater at {src}')
+    project = os.path.join(work, 'project')
+    # generated or per-build: the copy keeps its own (no re-download); copy2 keeps mtimes: unchanged = not rebuilt
+    shutil.copytree(src, project, dirs_exist_ok=True, ignore=shutil.ignore_patterns(
+        'build', 'managed_components', 'dependencies.lock', 'partitions.csv', '__pycache__', '.cache', 'sdkconfig',
+        'sdkconfig.old'))
+    paths = {name: os.path.join(work, name) for name in ('partitions.csv', 'sdkconfig.airflash', 'sdkconfig')}
+    with open(paths['partitions.csv'], 'w') as f:
+        f.write(csv)
+    with open(paths['sdkconfig.airflash'], 'w') as f:
+        f.write(updater_sdkconfig(dict(cfg, ESPTOOLPY_FLASHSIZE=f'{flash_mb}MB'), ssid, password))
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(paths['sdkconfig'])  # else the last install's Wi-Fi settings would win over today's menuconfig
+    args = ['-C', project, '-B', os.path.join(work, 'build'), '-D', 'SDKCONFIG=' + paths['sdkconfig'],
+            '-D', 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;' + paths['sdkconfig.airflash'],
+            '-D', 'AIRFLASH_PARTITIONS=' + paths['partitions.csv']]
+    print(f'building the updater for {target}, {flash_mb} MB, and installing it over USB (first time: 1–2 min)...')
+    idf_py(args + ['-p', port, 'flash'], project)  # one call: the token block prints once
+
+    print(f"waiting for the board to join Wi-Fi '{ssid}' (watching its USB console)...")
+    found = watch_console(console_lines(port), port, ssid, source=source)
+    if found is None:
+        b = find_by_mac(a, mac, ssid, port)
+        found = b['host'], b['name']
+    print(f'the updater is on the network at {found[0]} ({found[1]})')
+    a.host, a.mac, a.no_build = found[0], mac, True
+    remember(a.project, {'host': a.host, 'mac': mac, 'name': found[1]})
+    a.token = a.token or load_token()  # a first install on this laptop just created ~/.airflash/token
+    info = cmd_flash(a)
+    if info:
+        print('from now on, over Wi-Fi: idf.py airflash-flash / airflash-monitor / airflash-coredump')
 
 
 def cmd_monitor(a):
@@ -881,7 +1231,7 @@ def cmd_coredump(a):
 
 RUNNING_BECAUSE = {  # the updater's /info "running_because" → words
     'no_app': 'no app is installed yet',
-    'requested': 'it was asked to (a `flash` hand-over, the recovery pin or a USB erase)',
+    'requested': 'it was asked to (a `flash` hand-over, or a fresh USB install)',
     'app_rolled_back': 'the new app crashed or failed before confirming itself, so the board rolled back',
     'app_crash_loop': 'the app crashed several times in a row right after boot, so the board parked itself in the '
                       'updater: run `coredump` to see where, then fix and flash (or `run` to try it again)',
@@ -962,11 +1312,14 @@ def main(argv=None):
     common.add_argument('--subnet', help="network to scan (default: this laptop's /24)")
     common.add_argument('--token', default='',
                         help='pairing token (default: AIRFLASH_TOKEN, else ~/.airflash/token)')
-    common.add_argument('--app-port', type=int, default=8080)
-    common.add_argument('--log-port', type=int, default=3333)
+    common.add_argument('--app-port', type=int, help="default: the app's menuconfig, else 8080")
+    common.add_argument('--log-port', type=int, help="default: the app's menuconfig, else 3333")
 
     p = argparse.ArgumentParser(prog='airflash', description='Flash and monitor an ESP over Wi-Fi.')
     sub = p.add_subparsers(dest='cmd', required=True)
+    i = sub.add_parser('install', parents=[common], help='once per board, over USB: updater + layout, then flash')
+    i.add_argument('--port', required=True, help='the board\'s USB serial port, e.g. /dev/cu.usbmodem101 or COM5')
+    i.add_argument('--force', action='store_true', help='flash the app even if the compatibility checks fail')
     f = sub.add_parser('flash', parents=[common], help='build, check, hand over and upload')
     f.add_argument('--no-build', action='store_true', help='upload the existing build')
     f.add_argument('--force', action='store_true', help='flash even if the compatibility checks fail')
@@ -977,11 +1330,16 @@ def main(argv=None):
     sub.add_parser('run', parents=[common], help='updater: boot the installed app')
     sub.add_parser('find', parents=[common], help='list the airflash boards on this network')
     a = p.parse_args(argv)
-    commands = {'flash': cmd_flash, 'monitor': cmd_monitor, 'logs': cmd_logs, 'coredump': cmd_coredump,
+    commands = {'install': cmd_install, 'flash': cmd_flash, 'monitor': cmd_monitor, 'logs': cmd_logs, 'coredump': cmd_coredump,
                 'info': cmd_info, 'run': cmd_run, 'find': cmd_find}
     try:
-        a.token = load_token(a.token)
-        if a.cmd != 'find':
+        cfg = app_config(a.project) or {}
+        # the board's token is the app's menuconfig one if set (the install wrote that one into the board)
+        a.token = load_token(a.token or cfg.get('AIRFLASH_PAIRING_TOKEN', ''))
+        # ports changed in the app's menuconfig: talk to those, not the defaults (which may be the app's own server)
+        a.app_port = a.app_port or cfg.get('AIRFLASH_HTTP_PORT') or 8080
+        a.log_port = a.log_port or cfg.get('AIRFLASH_LOG_PORT') or 3333
+        if a.cmd not in ('find', 'install'):  # install finds the board over USB
             resolve(a)  # once, before the command: every command then talks to a.host
         commands[a.cmd](a)
     except Fail as e:

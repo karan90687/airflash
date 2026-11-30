@@ -9,17 +9,7 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # an app that resets before confirming itself goes back to the updater
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
-# recovery pin, off by default. To turn it on, replace the "is not set" line below with these lines
-# (or menuconfig -> Bootloader config -> GPIO triggers factory reset):
-# hold GPIO1 (XIAO pin D0) to GND (low) for 5 s at reset -> otadata is erased -> the updater runs.
-# Pick a pin your board doesn't drive at reset; _PIN_HIGH instead of _PIN_LOW triggers on 3.3 V.
-# The empty DATA_FACTORY_RESET line keeps all data partitions (the default would erase "nvs").
-#   CONFIG_BOOTLOADER_FACTORY_RESET=y
-#   CONFIG_BOOTLOADER_NUM_PIN_FACTORY_RESET=1
-#   CONFIG_BOOTLOADER_FACTORY_RESET_PIN_LOW=y
-#   CONFIG_BOOTLOADER_HOLD_TIME_GPIO=5
-#   CONFIG_BOOTLOADER_OTA_DATA_ERASE=y
-#   CONFIG_BOOTLOADER_DATA_FACTORY_RESET=""
+# no GPIO factory reset: the way back to the updater is the app's hand-over or a USB install
 # CONFIG_BOOTLOADER_FACTORY_RESET is not set
 
 # ---- keep the updater out of the user app's nvs partition ----

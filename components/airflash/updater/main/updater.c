@@ -5,11 +5,11 @@
  *   - fresh install (otadata blank, ota_0 empty)
  *   - the app in ota_0 reset before confirming itself (rollback → otadata says ABORTED)
  *   - the app crashed right after boot several times in a row (the airflash component marked it INVALID)
- *   - recovery pin held at reset, or otadata erased (over USB, or later by the app hook)
+ *   - otadata erased (by the USB install, or by the app's hand-over hook)
  *
  * HTTP API (port 80):
  *   POST /update  body = app .bin  → write ota_0, verify, boot it
- *   POST /run                      → boot the app already in ota_0 (e.g. after using the recovery pin)
+ *   POST /run                      → boot the app already in ota_0 again
  *   GET  /info                     → JSON: name, mac, auth, updater, chip, flash, partitions, installed app, why we're running
  *   GET  /nonce                    → a one-time challenge for the protected requests
  *   GET / DELETE /coredump         → crash dump of an app that crashed before it could serve it itself
@@ -166,7 +166,7 @@ static const char *why_running(void)
         if (st == ESP_OTA_IMG_ABORTED) return "app_rolled_back";  // app reset/crashed before confirming
         if (st == ESP_OTA_IMG_INVALID) return "app_crash_loop";   // airflash parked it: crashed on every boot
     }
-    return "requested";                         // otadata cleared: recovery pin, USB erase, or app hook
+    return "requested";                         // otadata cleared: USB install or the app's hand-over hook
 }
 
 static const char *reset_reason_str(esp_reset_reason_t r)
@@ -450,8 +450,8 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         if (!s_failing_since) {
             s_failing_since = now | 1;
         } else if (!s_advised && now - s_failing_since >= pdMS_TO_TICKS(30000)) {
-            ESP_LOGW(TAG, "still not connected after 30 s: if the Wi-Fi name or password changed, "
-                          "reinstall the updater over USB with the new settings");
+            ESP_LOGW(TAG, "still not connected after 30 s: if the Wi-Fi name or password changed, set it in your "
+                          "app's idf.py menuconfig → airflash and run idf.py -p <port> airflash-install again");
             s_advised = true;
         }
     }
@@ -493,13 +493,14 @@ void app_main(void)
     load_token();  // before anything is served
     if (!s_key[0]) {
         ESP_LOGW(TAG, "no airflash token on this board: anyone on this network can flash it and read its crash dumps "
-                      "(reinstall the updater over USB to set one)");
+                      "(run idf.py -p <port> airflash-install to set one)");
     }
     ESP_LOGI(TAG, "updater %s running because: %s (reset: %s)",
              esp_app_get_description()->version, why_running(), reset_reason_str(esp_reset_reason()));
 
     if (!CONFIG_UPD_WIFI_SSID[0]) {
-        ESP_LOGE(TAG, "no Wi-Fi set: idf.py menuconfig → airflash, then flash the updater again over USB");
+        ESP_LOGE(TAG, "no Wi-Fi set: set it in your app's idf.py menuconfig → airflash "
+                      "and run idf.py -p <port> airflash-install");
         return;  // nothing to serve without a network; the chip stays up, idle
     }
     wifi_start();

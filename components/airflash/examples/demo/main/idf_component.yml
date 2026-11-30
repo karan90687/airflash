@@ -1,0 +1,9 @@
+dependencies:
+  karan90687/airflash:
+    version: "*"
+    # Inside the airflash repository: use the component two folders up instead of the registry's.
+    # A copy made with idf.py create-project-from-example gets this example without this line.
+    override_path: "../../../"
+  # example_connect(): ESP-IDF's helper that joins the Wi-Fi set in menuconfig → Example Connection Configuration
+  protocol_examples_common:
+    path: ${IDF_PATH}/examples/common_components/protocol_examples_common
