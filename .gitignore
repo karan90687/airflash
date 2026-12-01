@@ -29,3 +29,6 @@ __pycache__/
 
 # local paste file, never published
 /logs.txt
+
+# compote package output
+/components/airflash/dist

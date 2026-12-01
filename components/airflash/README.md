@@ -10,7 +10,7 @@ Flash and monitor ESP32-S3 apps over Wi-Fi with `idf.py`. Plug in USB once per b
 **1. Add the component**
 
 ```bash
-idf.py add-dependency "karan90687/airflash==0.1.0"
+idf.py add-dependency "hexcore/airflash==0.1.0"
 ```
 
 **2. Start it** in `app_main()`, after your network is up:
@@ -33,10 +33,10 @@ No Wi-Fi code in your app? Turn on menuconfig → airflash → **Connect to Wi-F
 idf.py build
 
 # macOS / Linux
-ln -s managed_components/karan90687__airflash/tool/idf_ext.py idf_ext.py
+ln -s managed_components/hexcore__airflash/tool/idf_ext.py idf_ext.py
 
 # Windows (copy it again after updating the component)
-copy managed_components\karan90687__airflash\tool\idf_ext.py idf_ext.py
+copy managed_components\hexcore__airflash\tool\idf_ext.py idf_ext.py
 ```
 
 **4. Configure** with `idf.py menuconfig`:
@@ -99,7 +99,7 @@ The tool tells you when. Don't `idf.py flash` an airflash board over USB: it rem
 ## Example
 
 ```bash
-idf.py create-project-from-example "karan90687/airflash^0.1.0:demo"
+idf.py create-project-from-example "hexcore/airflash^0.1.0:demo"
 ```
 
 A small web page with buttons that crash the board in different ways: watch the crash in `airflash-monitor`, decode

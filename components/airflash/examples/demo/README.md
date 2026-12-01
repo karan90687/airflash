@@ -13,7 +13,7 @@ download the crash dump, all without a USB cable after the first install.
 
 1. **Get the project:**
    ```bash
-   idf.py create-project-from-example "karan90687/airflash^0.1.0:demo"
+   idf.py create-project-from-example "hexcore/airflash^0.1.0:demo"
    cd demo
    ```
    (In the airflash repository, it's `components/airflash/examples/demo`.)
@@ -22,7 +22,7 @@ download the crash dump, all without a USB cable after the first install.
 3. **Build, and add the `idf.py airflash-*` commands** to the project (once). The build prints the exact line:
    ```bash
    idf.py build
-   ln -s managed_components/karan90687__airflash/tool/idf_ext.py idf_ext.py
+   ln -s managed_components/hexcore__airflash/tool/idf_ext.py idf_ext.py
    ```
    (In the airflash repository: `ln -s ../../tool/idf_ext.py idf_ext.py`. On Windows, copy the file instead.)
 4. **Install over USB, once:** `idf.py -p <port> airflash-install`. It ends with `done: airflash_demo is running`.

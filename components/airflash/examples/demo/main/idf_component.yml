@@ -1,5 +1,5 @@
 dependencies:
-  karan90687/airflash:
+  hexcore/airflash:
     version: "*"
     # Inside the airflash repository: use the component two folders up instead of the registry's.
     # A copy made with idf.py create-project-from-example gets this example without this line.

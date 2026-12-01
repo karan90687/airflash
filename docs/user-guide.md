@@ -42,7 +42,7 @@ Setup: see the [README](../README.md#quick-start).
 
 Options go after the command: `idf.py airflash-flash --airflash-host 192.168.1.50`.
 
-The tool also runs as `python managed_components/karan90687__airflash/tool/airflash.py <command> [project]`, with
+The tool also runs as `python managed_components/hexcore__airflash/tool/airflash.py <command> [project]`, with
 `--host`, `--token`, `--force`, `--subnet`, `--port`. `logs`, `info`, `find` and `run` need only Python 3.
 
 ## Wi-Fi
