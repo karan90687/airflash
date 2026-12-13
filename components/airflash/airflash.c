@@ -56,6 +56,10 @@
 #include "mdns.h"
 #include "mbedtls/md.h"
 #include "mbedtls/constant_time.h"
+#include "mbedtls/platform_util.h"
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#include "psa/crypto.h"  // mbedTLS 4: hashing runs on PSA, which needs psa_crypto_init() (safe to call again)
+#endif
 #include "airflash.h"
 
 // Weak: a plain reference to WIFI_EVENT would drag the whole Wi-Fi driver into Ethernet-only apps.
@@ -464,14 +468,37 @@ static void new_nonce(char out[33])
     hex(r, sizeof r, out);
 }
 
+// HMAC-SHA256 (RFC 2104) from plain SHA-256: mbedTLS 4 (ESP-IDF 6) keeps its HMAC functions private, the hash
+// functions are public in every supported ESP-IDF. One code path for all versions.
+static int hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, size_t len, uint8_t out[32])
+{
+    const mbedtls_md_info_t *sha256 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    uint8_t k[64] = {0}, pad[64];
+    int err = 0;
+    if (key_len > sizeof k) err = mbedtls_md(sha256, key, key_len, k);  // longer keys are hashed first
+    else memcpy(k, key, key_len);
+    mbedtls_md_context_t c;
+    mbedtls_md_init(&c);
+    err = err || mbedtls_md_setup(&c, sha256, 0);
+    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;
+    err = err || mbedtls_md_starts(&c) || mbedtls_md_update(&c, pad, 64) || mbedtls_md_update(&c, msg, len) ||
+          mbedtls_md_finish(&c, out);
+    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;
+    err = err || mbedtls_md_starts(&c) || mbedtls_md_update(&c, pad, 64) || mbedtls_md_update(&c, out, 32) ||
+          mbedtls_md_finish(&c, out);
+    mbedtls_md_free(&c);
+    mbedtls_platform_zeroize(k, sizeof k);  // the token: don't leave it on the stack
+    mbedtls_platform_zeroize(pad, sizeof pad);
+    return err ? -1 : 0;
+}
+
 // mac_hex == lowercase hex HMAC-SHA256(token, msg)? Compared in constant time.
 static bool hmac_ok(const char *msg, const char *mac_hex)
 {
     uint8_t mac[32];
     char want[65];
     if (strlen(mac_hex) != 64 ||
-        mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)s_key, strlen(s_key),
-                        (const uint8_t *)msg, strlen(msg), mac) != 0) {
+        hmac_sha256((const uint8_t *)s_key, strlen(s_key), (const uint8_t *)msg, strlen(msg), mac) != 0) {
         return false;
     }
     hex(mac, sizeof mac, want);
@@ -1122,6 +1149,9 @@ esp_err_t airflash_start(void)
     airflash_capture_logs();  // no-op if the early hook already ran
     report_boot();
     board_name();  // before wifi_start(): it's also the DHCP hostname
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    psa_crypto_init();  // before the first hash (token check, upload hash); a failure shows up as a failed hash
+#endif
     load_token();  // before anything is served
     if (!s_key[0]) {
         ESP_LOGW(TAG, "no airflash token on this board: anyone on this network can flash it and read its logs "

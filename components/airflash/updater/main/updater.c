@@ -42,9 +42,13 @@
 #include "esp_http_server.h"
 #include "mdns.h"
 #include "cJSON.h"
+#include "esp_idf_version.h"
 #include "mbedtls/md.h"
-#include "mbedtls/sha256.h"
 #include "mbedtls/constant_time.h"
+#include "mbedtls/platform_util.h"
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#include "psa/crypto.h"  // mbedTLS 4: hashing runs on PSA, which needs psa_crypto_init() (safe to call again)
+#endif
 
 static const char *TAG = "updater";
 static char s_name[64];  // mDNS + DHCP hostname, "name" in /info (63 = longest mDNS label)
@@ -85,14 +89,37 @@ static void load_token(void)
     memcpy(s_key, b + 8, 64);  // s_key[64] stays '\0'
 }
 
+// HMAC-SHA256 (RFC 2104) from plain SHA-256: mbedTLS 4 (ESP-IDF 6) keeps its HMAC functions private, the hash
+// functions are public in every supported ESP-IDF. One code path for all versions.
+static int hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, size_t len, uint8_t out[32])
+{
+    const mbedtls_md_info_t *sha256 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    uint8_t k[64] = {0}, pad[64];
+    int err = 0;
+    if (key_len > sizeof k) err = mbedtls_md(sha256, key, key_len, k);  // longer keys are hashed first
+    else memcpy(k, key, key_len);
+    mbedtls_md_context_t c;
+    mbedtls_md_init(&c);
+    err = err || mbedtls_md_setup(&c, sha256, 0);
+    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;
+    err = err || mbedtls_md_starts(&c) || mbedtls_md_update(&c, pad, 64) || mbedtls_md_update(&c, msg, len) ||
+          mbedtls_md_finish(&c, out);
+    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;
+    err = err || mbedtls_md_starts(&c) || mbedtls_md_update(&c, pad, 64) || mbedtls_md_update(&c, out, 32) ||
+          mbedtls_md_finish(&c, out);
+    mbedtls_md_free(&c);
+    mbedtls_platform_zeroize(k, sizeof k);  // the token: don't leave it on the stack
+    mbedtls_platform_zeroize(pad, sizeof pad);
+    return err ? -1 : 0;
+}
+
 // mac_hex == lowercase hex HMAC-SHA256(token, msg)? Compared in constant time.
 static bool hmac_ok(const char *msg, const char *mac_hex)
 {
     uint8_t mac[32];
     char want[65];
     if (strlen(mac_hex) != 64 ||
-        mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)s_key, strlen(s_key),
-                        (const uint8_t *)msg, strlen(msg), mac) != 0) {
+        hmac_sha256((const uint8_t *)s_key, strlen(s_key), (const uint8_t *)msg, strlen(msg), mac) != 0) {
         return false;
     }
     hex(mac, sizeof mac, want);
@@ -219,24 +246,25 @@ static esp_err_t update_post(httpd_req_t *req)
     esp_err_t err = esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &ota);
     if (err != ESP_OK) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
 
-    mbedtls_sha256_context sha;
-    mbedtls_sha256_init(&sha);
-    mbedtls_sha256_starts(&sha, 0);
+    mbedtls_md_context_t sha;  // the md API: mbedTLS 4 (ESP-IDF 6) made the sha256_* functions private
+    mbedtls_md_init(&sha);
+    bool hashed = mbedtls_md_setup(&sha, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0) == 0 &&
+                  mbedtls_md_starts(&sha) == 0;
     char *buf = malloc(4096);
     int left = req->content_len, timeouts = 0;
     while (left > 0 && buf) {
         int r = httpd_req_recv(req, buf, left < 4096 ? left : 4096);
         if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5) continue;
         if (r <= 0) break;
-        mbedtls_sha256_update(&sha, (const uint8_t *)buf, r);
+        hashed = hashed && mbedtls_md_update(&sha, (const uint8_t *)buf, r) == 0;
         // the first write also checks the image magic byte (0xE9)
         if ((err = esp_ota_write(ota, buf, r)) != ESP_OK) break;
         left -= r;
     }
     free(buf);
     uint8_t d[32];
-    bool hashed = mbedtls_sha256_finish(&sha, d) == 0;
-    mbedtls_sha256_free(&sha);
+    hashed = hashed && mbedtls_md_finish(&sha, d) == 0;
+    mbedtls_md_free(&sha);
     if (left > 0) {
         esp_ota_abort(ota);
         ESP_LOGE(TAG, "upload aborted, %d bytes missing (%s)", left, esp_err_to_name(err));
@@ -490,6 +518,9 @@ static void wifi_start(void)
 void app_main(void)
 {
     board_name();  // before wifi_start(): it's also the DHCP hostname
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    psa_crypto_init();  // before the first hash (token check, upload hash); a failure shows up as a failed hash
+#endif
     load_token();  // before anything is served
     if (!s_key[0]) {
         ESP_LOGW(TAG, "no airflash token on this board: anyone on this network can flash it and read its crash dumps "
