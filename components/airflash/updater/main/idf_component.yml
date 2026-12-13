@@ -1,2 +1,6 @@
 dependencies:
   espressif/mdns: "^1"
+  espressif/cjson:  # ESP-IDF 6 removed its built-in json component
+    version: "^1.7.19"
+    rules:
+      - if: "idf_version >=6.0"
