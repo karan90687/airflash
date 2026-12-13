@@ -17,7 +17,7 @@ Setup: see the [README](../README.md#quick-start).
 - `airflash-flash` asks the running app to reboot into the updater, which receives the new app, checks it and boots it.
 - A new app that crashes, or isn't online within 60 s, rolls back to the updater, so the board stays flashable.
 - The app streams its logs from its first startup line (`ESP_LOGx`, `printf`, panic text).
-- Ports: log stream on TCP 3333 and control on HTTP 8080 (your app), the updater on HTTP 80.
+- Ports: log stream on TCP 3333 and control on HTTP 8080 (your app; both changeable in menuconfig → airflash), the updater on HTTP 80.
 
 ## Commands and options
 
@@ -137,7 +137,7 @@ Fixed: a new app gets 60 s to get online, a crash counts toward the crash loop w
 | Static internal RAM | ~23 KB: 16 KB log buffer, 4 KB crash-dump log tail, ~3 KB other |
 | Heap at runtime | ~15–17 KB (tasks, HTTP server, mDNS, sockets) |
 | Flash | airflash ~10 KB, mDNS ~37 KB, HTTP server ~24 KB (if your app doesn't use it already), core dump ~10 KB |
-| Ports | 8080 (HTTP), 3333 (TCP), 32800 (UDP, localhost only) |
+| Ports (defaults) | 8080 (HTTP), 3333 (TCP), 32800 (UDP, localhost only) |
 
 ## Troubleshooting
 
@@ -157,7 +157,7 @@ Fixed: a new app gets 60 s to get online, a crash counts toward the crash loop w
 | `the image changed on the way` / `the upload doesn't match its signature` | flash again; if it repeats, something on the network alters the traffic |
 | `... the board's layout has to change — run idf.py -p <port> airflash-install (USB) once` | do that: data partitions changed or the app outgrew `ota_0` |
 | `the app expects its partition table at 0x..., the board's is at 0x8000` | menuconfig → Partition Table → Offset of partition table → `0x8000` |
-| `the new app's airflash couldn't start (...) and the board rolled back` | port 8080, 3333 or 32800 taken by your app, or heap short: change the port option or free heap |
+| `the new app's airflash couldn't start (...) and the board rolled back` | one of airflash's ports (default 8080, 3333, 32800) is taken by your app, or heap is short: change the port in menuconfig → airflash, or free heap |
 | `the new app could not join Wi-Fi '...' within 60 s and rolled back` | fix the app's Wi-Fi ([reasons](#crashes-and-rollback)), flash again |
 | `never called airflash_start() within 60 s` | app's own network code stuck or slow: fix it, or confirm the app yourself sooner (`esp_ota_mark_app_valid_cancel_rollback()`; no rollback then) |
 | `the new app did not confirm itself and the board rolled back to the updater` | it crashed: `airflash-coredump`, fix, flash |
@@ -176,7 +176,6 @@ Fixed: a new app gets 60 s to get online, a crash counts toward the crash loop w
 - The laptop must be on the board's network (no guest networks with client isolation).
 - Traffic is not encrypted: someone on the network can read the logs.
 - ROM and bootloader lines show only over USB.
-- Only the default build folder works: the commands read `<project>/build`, so `idf.py -B <folder>` builds are not found.
 
 ## Contributing
 

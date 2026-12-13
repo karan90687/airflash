@@ -62,7 +62,7 @@ menu "airflash"
             Every esp_http_server instance needs an internal UDP socket on 127.0.0.1 (its "ctrl_port"),
             and it must be unique per server: two servers on one port can't both start. It's never
             reachable from the network. Apps keep IDF's default 32768 for their own server and usually
-            take 32769 for a second one (e.g. the ESP32 camera web server), so airflash uses 32800.
+            take 32769 for a second one (e.g. the ESP32 camera web server), so airflash defaults to 32800.
             Change it only if your app already uses this port.
 
     config AIRFLASH_LOG_PORT
@@ -70,8 +70,8 @@ menu "airflash"
         default 3333
         help
             Read it with `idf.py airflash-monitor` or `airflash.py logs`. Each connection starts with a
-            challenge-response (the board's pairing token), so plain `nc <ip> 3333` and
-            `idf.py -p socket://<ip>:3333 monitor` don't work.
+            challenge-response (the board's pairing token), so plain `nc <ip> <port>` and
+            `idf.py -p socket://<ip>:<port> monitor` don't work.
 
     config AIRFLASH_LOG_BUF_SIZE
         int "Log ring buffer size (bytes)"

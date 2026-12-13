@@ -4,15 +4,16 @@
  *  - captures every ESP_LOGx line, esp_rom_printf output (startup lines, task watchdog, core dump progress) and
  *    the panic handler's own text, from the app's first lines, into a RAM ring buffer that SURVIVES software
  *    resets, panics and watchdog resets (not power-off); the newest part also goes into the core dump
- *  - streams it over TCP (port 3333) to idf.py airflash-monitor / airflash.py logs (not plain nc): up to
- *    AIRFLASH_LOG_CLIENTS viewers, each answers a challenge first, then resumes exactly where it stopped
- *  - HTTP control (port 8080):  GET /info, GET /nonce, POST /reboot-to-updater, GET + DELETE /coredump
+ *  - streams it over TCP (CONFIG_AIRFLASH_LOG_PORT, default 3333) to idf.py airflash-monitor / airflash.py logs
+ *    (not plain nc): up to 3 viewers, each answers a challenge first, then resumes exactly where it stopped
+ *  - HTTP control (CONFIG_AIRFLASH_HTTP_PORT, default 8080): GET /info, GET /nonce, POST /reboot-to-updater,
+ *    GET + DELETE /coredump
  *  - pairing: the updater install writes a token into the `upd_cfg` partition; with one there, the log stream,
  *    /reboot-to-updater and /coredump need proof of it (HMAC of a fresh nonce: the token never crosses the
  *    network). Lock only, nothing is encrypted. No token (or an unreadable one) = open mode, never an error.
  *  - after a crash: logs the reset reason on the next boot (+ a crash summary if the panic text wasn't captured)
  *  - first boot after a flash: confirms the app once it's on the network; if it isn't after
- *    AIRFLASH_ROLLBACK_TIMEOUT_S, aborts with the reason, so the bootloader rolls back to the updater
+ *    60 s, aborts with the reason, so the bootloader rolls back to the updater
  *  - parks an app that crashes right after every boot in the updater (AIRFLASH_CRASH_LOOP_COUNT)
  *
  * Rule: airflash must never be the reason an app doesn't work. Whatever can't work here (older IDF, missing
@@ -62,7 +63,7 @@
 extern esp_event_base_t const WIFI_EVENT __attribute__((weak));
 
 static const char *TAG = "airflash";
-#define AIRFLASH_VERSION "0.1.0"
+#define AIRFLASH_VERSION "0.1.1"
 
 static bool is_crash(esp_reset_reason_t r)
 {

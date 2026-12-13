@@ -7,11 +7,12 @@ extern "C" {
 
 /**
  * Start the airflash companion inside your app (the airflash updater in `factory` does the flashing):
- *   TCP  <log_port, 3333>     log stream from the app's first line (idf.py airflash-monitor / airflash.py logs)
- *   GET  <http_port, 8080>/info               → {"role":"app", name, mac, project, version, state, auth, ...}
- *   GET  <http_port, 8080>/nonce              → a one-time challenge for the requests below
- *   POST <http_port, 8080>/reboot-to-updater  → hand over to the updater for the next flash
- *   GET/DELETE <http_port>/coredump          → the last crash dump (needs CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y)
+ * (log_port = CONFIG_AIRFLASH_LOG_PORT, default 3333; http_port = CONFIG_AIRFLASH_HTTP_PORT, default 8080)
+ *   TCP        <log_port>                     log stream from the app's first line (idf.py airflash-monitor)
+ *   GET        <http_port>/info               → {"role":"app", name, mac, project, version, state, auth, ...}
+ *   GET        <http_port>/nonce              → a one-time challenge for the requests below
+ *   POST       <http_port>/reboot-to-updater  → hand over to the updater for the next flash
+ *   GET/DELETE <http_port>/coredump           → the last crash dump (needs CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y)
  *
  * Pairing: if the updater install wrote a token into the `upd_cfg` partition, the log stream, /reboot-to-updater
  * and /coredump need proof of it (HMAC-SHA256 of a nonce; the token itself never crosses the network).

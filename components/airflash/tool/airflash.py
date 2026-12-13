@@ -79,8 +79,10 @@ def version_tuple(v):
 
 
 def drift_note(board, component):
-    """The note for a board whose updater is older than this component (installed with an older one), else None."""
-    if board and component and version_tuple(board) < version_tuple(component):
+    """The note for a board whose updater is older than this component (installed with an older one), else None.
+    Only major.minor counts: a patch release (0.1.0 → 0.1.1) never changes the updater, so an updater change
+    always comes with a new minor version."""
+    if board and component and version_tuple(board)[:2] < version_tuple(component)[:2]:
         return (f"note: this board's updater is {board}, your airflash component is {component}: "
                 'update it over USB with idf.py -p <port> airflash-install')
     return None
@@ -120,26 +122,25 @@ def read_partition_table(path):
     return parts
 
 
-def app_config(project_dir):
-    """The app's menuconfig as build/config/sdkconfig.json has it, or None (not built, or unreadable)."""
+def app_config(build):
+    """The app's menuconfig as <build>/config/sdkconfig.json has it, or None (not built, or unreadable)."""
     try:
-        with open(os.path.join(project_dir, 'build', 'config', 'sdkconfig.json')) as f:
+        with open(os.path.join(build, 'config', 'sdkconfig.json')) as f:
             return json.load(f)
     except (OSError, ValueError):
         return None
 
 
-def read_project(project_dir):
-    build = os.path.join(project_dir, 'build')
+def read_project(build):
     try:
         with open(os.path.join(build, 'project_description.json')) as f:
             desc = json.load(f)
         with open(os.path.join(build, 'flasher_args.json')) as f:
             flasher = json.load(f)
     except FileNotFoundError:
-        raise Fail(f'no build found in {project_dir} (build it first, or drop --no-build)')
+        raise Fail(f'no build found in {build} (build it first, or drop --no-build)')
     pt = flasher.get('partition-table', {}).get('file')
-    cfg = app_config(project_dir)  # None = unknown
+    cfg = app_config(build)  # None = unknown
     pt_offset = (cfg or {}).get('PARTITION_TABLE_OFFSET')  # an int, or a "0x8000" string
     return {
         'build_dir': desc['build_dir'],
@@ -255,7 +256,7 @@ def explain_abort(seconds, detail):
     m = re.match(r'airflash_start\(\) failed \((.*)\)$', detail)  # an esp_err_t name (or "UNKNOWN ERROR")
     if m:  # the app may be on the network fine: airflash itself couldn't run, so nothing could confirm the app
         return (f"the new app's airflash couldn't start ({m[1]}) and the board rolled back",
-                'is port 8080 or 3333 already used by the app, or is memory short? (menuconfig → airflash → ports)')
+                "is one of airflash's ports already used by the app (menuconfig → airflash), or is memory short?")
     m = re.match(r"Wi-Fi '(.*)': reason (\d+) (\S*)$", detail)
     if m:
         what, why = f"could not join Wi-Fi '{m[1]}' within {seconds} s", wifi_hint(int(m[2]), m[3])
@@ -566,7 +567,7 @@ def board_from(a):
 
 def not_found(a):
     """The error once a command gives up on a.host: what to check, and how to see the real reason."""
-    saved = load_board(a.project)
+    saved = load_board(a.build)
     name = saved.get('name') if saved and saved['host'] == a.host else None
     try:  # the network the board is on (where it was last seen), not necessarily the laptop's
         where = ipaddress.ip_network(f'{a.host}/24', strict=False)
@@ -691,19 +692,18 @@ def table(boards):
     return '\n'.join('  '.join(c.ljust(w) for c, w in zip(r, widths)) for r in rows)
 
 
-def load_board(project):
-    """The board remembered in build/airflash.json, or None (never saved, or a damaged file)."""
+def load_board(build):
+    """The board remembered in <build>/airflash.json, or None (never saved, or a damaged file)."""
     try:
-        with open(os.path.join(project, 'build', 'airflash.json')) as f:
+        with open(os.path.join(build, 'airflash.json')) as f:
             saved = json.load(f)
         return saved if isinstance(saved, dict) and saved.get('host') else None
     except (OSError, ValueError):
         return None
 
 
-def remember(project, board):
-    """Save it next to the build: per project, never committed. No build/ = not a built project: skip."""
-    build = os.path.join(project, 'build')
+def remember(build, board):
+    """Save it next to the build: per project, never committed. No build folder = not a built project: skip."""
     if os.path.isdir(build):
         with open(os.path.join(build, 'airflash.json'), 'w') as f:
             json.dump({k: board.get(k) for k in ('host', 'mac', 'name')}, f)
@@ -757,7 +757,7 @@ def resolve(a):
     a.mac = None
     if a.host:
         return
-    saved = load_board(a.project)
+    saved = load_board(a.build)
     if saved:
         role, info = Board(saved['host'], a.token, a.app_port, a.log_port).who(wait=3)
         if role and info.get('mac') == saved.get('mac'):  # same MAC = same board (another one may have its old IP)
@@ -774,7 +774,7 @@ def resolve(a):
     print(note, file=sys.stderr)
     a.host, a.mac = board['host'], board.get('mac')  # waiting on its old IP: only its MAC answering counts
     if board is not saved:  # found by the scan: remember it for next time
-        remember(a.project, board)
+        remember(a.build, board)
 
 
 # ---------- one-time USB install ----------
@@ -979,8 +979,8 @@ def find_by_mac(a, mac, ssid, port, wait=60):
 def cmd_flash(a):
     """→ the new app's /info once it runs, else None."""
     if not a.no_build:
-        idf_py(['build'], a.project)
-    proj = read_project(a.project)
+        idf_py(['-B', a.build, 'build'], a.project)
+    proj = read_project(a.build)
     img = read_app_image(proj['app_bin'])
     print(f"app: {img['project']} {img['version']} (IDF {img['idf']}, {chip_name(img['chip_id'])}), {kb(img['size'])}")
 
@@ -1003,7 +1003,7 @@ def cmd_flash(a):
         info = board.wait_for('updater', 40)
         if info is None:
             raise Fail('the app rebooted but the updater never answered (check the board with `logs`)')
-    remember(a.project, entry(a.host, info))
+    remember(a.build, entry(a.host, info))
 
     problems, warnings = check_compatibility(img, proj, info)
     for w in warnings:
@@ -1063,7 +1063,7 @@ def wait_for_new_app(board, wait=60):
 def cmd_install(a):
     """Once per board, over USB: the updater with the app's menuconfig Wi-Fi and a flash layout made for the app,
     then the app itself over Wi-Fi, as every later `flash` does."""
-    proj, port = read_project(a.project), a.port
+    proj, port = read_project(a.build), a.port
     cfg = proj['config']
     wifi = wifi_for_updater(cfg)
     if not wifi:
@@ -1149,7 +1149,7 @@ def cmd_install(a):
         found = b['host'], b['name']
     print(f'the updater is on the network at {found[0]} ({found[1]})')
     a.host, a.mac, a.no_build = found[0], mac, True
-    remember(a.project, {'host': a.host, 'mac': mac, 'name': found[1]})
+    remember(a.build, {'host': a.host, 'mac': mac, 'name': found[1]})
     a.token = a.token or load_token()  # a first install on this laptop just created ~/.airflash/token
     info = cmd_flash(a)
     if info:
@@ -1184,7 +1184,7 @@ def cmd_monitor(a):
                     return
 
     threading.Thread(target=relay, daemon=True).start()
-    sys.exit(idf_py(['-p', f'socket://127.0.0.1:{srv.getsockname()[1]}', 'monitor'], a.project, check=False))
+    sys.exit(idf_py(['-B', a.build, '-p', f'socket://127.0.0.1:{srv.getsockname()[1]}', 'monitor'], a.project, check=False))
 
 
 def cmd_logs(a):
@@ -1196,7 +1196,7 @@ def cmd_logs(a):
 
 
 def cmd_coredump(a):
-    proj = read_project(a.project)
+    proj = read_project(a.build)
     board = board_from(a)
     role, _ = board.who(wait=30)
     if role is None:
@@ -1208,7 +1208,7 @@ def cmd_coredump(a):
     if status != 200:
         raise Fail(f'/coredump failed: {status}')
 
-    path = os.path.join(a.project, 'build', 'airflash_coredump.bin')
+    path = os.path.join(a.build, 'airflash_coredump.bin')
     with open(path, 'wb') as f:
         f.write(raw)
     board.request('DELETE', port, '/coredump')  # the board's copy is a mailbox: something there = a NEW crash
@@ -1226,7 +1226,7 @@ def cmd_coredump(a):
     if dump_sha and not elf_sha.startswith(dump_sha):
         raise Fail(f'the dump is from another build (ELF SHA {dump_sha}..., this build {elf_sha[:len(dump_sha)]}...). '
                    f'Decode it with that build: idf.py coredump-info -c {path}')
-    idf_py(['coredump-info', '-c', path], a.project, check=False)
+    idf_py(['-B', a.build, 'coredump-info', '-c', path], a.project, check=False)
 
 
 RUNNING_BECAUSE = {  # the updater's /info "running_because" → words
@@ -1242,7 +1242,7 @@ def cmd_info(a):
     role, info = board_from(a).who(wait=15)
     if role is None:
         raise not_found(a)
-    remember(a.project, entry(a.host, info))
+    remember(a.build, entry(a.host, info))
     dump = info.get('coredump')
     dump_line = f'crash dump waiting ({kb(dump)}): run `coredump`' if dump else 'no crash dump'
     pairing = 'pairing: on' if info.get('auth') else 'pairing: OFF (anyone on this network can flash it)'
@@ -1281,8 +1281,8 @@ def cmd_find(a):
         raise Fail(f'no airflash board found on {net} (powered? on the same Wi-Fi as this laptop? '
                    f'a bigger network: --subnet, e.g. 10.0.0.0/22)')
     print(table(boards))
-    if len(boards) == 1 and not load_board(a.project):  # only a first board: never replace the project's own
-        remember(a.project, boards[0])
+    if len(boards) == 1 and not load_board(a.build):  # only a first board: never replace the project's own
+        remember(a.build, boards[0])
 
 
 def idf_py(args, cwd, check=True):
@@ -1307,6 +1307,7 @@ def main(argv=None):
         sys.stdout.reconfigure(line_buffering=True)
     common = argparse.ArgumentParser(add_help=False)  # options accepted after every command
     common.add_argument('project', nargs='?', default='.', help='ESP-IDF project folder (default: .)')
+    common.add_argument('--build-dir', help='its build folder, as idf.py -B (default: <project>/build)')
     common.add_argument('--host', default=os.environ.get('AIRFLASH_HOST') or None,
                         help='board IP or name (default: the remembered board, else a network scan)')
     common.add_argument('--subnet', help="network to scan (default: this laptop's /24)")
@@ -1330,10 +1331,11 @@ def main(argv=None):
     sub.add_parser('run', parents=[common], help='updater: boot the installed app')
     sub.add_parser('find', parents=[common], help='list the airflash boards on this network')
     a = p.parse_args(argv)
+    a.build = os.path.abspath(a.build_dir or os.path.join(a.project, 'build'))
     commands = {'install': cmd_install, 'flash': cmd_flash, 'monitor': cmd_monitor, 'logs': cmd_logs, 'coredump': cmd_coredump,
                 'info': cmd_info, 'run': cmd_run, 'find': cmd_find}
     try:
-        cfg = app_config(a.project) or {}
+        cfg = app_config(a.build) or {}
         # the board's token is the app's menuconfig one if set (the install wrote that one into the board)
         a.token = load_token(a.token or cfg.get('AIRFLASH_PAIRING_TOKEN', ''))
         # ports changed in the app's menuconfig: talk to those, not the defaults (which may be the app's own server)

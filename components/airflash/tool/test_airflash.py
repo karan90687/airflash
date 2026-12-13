@@ -84,9 +84,9 @@ with tempfile.TemporaryDirectory() as tmp:
     write(build, 'flasher_args.json', b'{}')
     for value, want in ((0x9000, 0x9000), ('0x8000', 0x8000)):
         write(os.path.join(build, 'config'), 'sdkconfig.json', json.dumps({'PARTITION_TABLE_OFFSET': value}).encode())
-        assert airflash.read_project(os.path.join(tmp, 'p'))['partition_table_offset'] == want
+        assert airflash.read_project(build)['partition_table_offset'] == want
     os.remove(os.path.join(build, 'config', 'sdkconfig.json'))
-    assert airflash.read_project(os.path.join(tmp, 'p'))['partition_table_offset'] is None
+    assert airflash.read_project(build)['partition_table_offset'] is None
 
 # the build ID inside a core dump: note name (20 bytes, padded) + u32 version + ELF SHA as text
 blob = b'junk' + b'ESP_CORE_DUMP_INFO\0\0' + struct.pack('<I', 2) + b'abcdef012\0' + b'more'
@@ -284,24 +284,24 @@ assert err.getvalue() == ('warning: airflash-open has no airflash token: anyone 
 
 # remembered board: build/airflash.json, only in a built project, damaged file = nothing remembered
 with tempfile.TemporaryDirectory() as proj:
-    airflash.remember(proj, found('10.42.0.104', 'aa'))
-    assert airflash.load_board(proj) is None
+    airflash.remember(os.path.join(proj, 'build'), found('10.42.0.104', 'aa'))
+    assert airflash.load_board(os.path.join(proj, 'build')) is None
     os.mkdir(os.path.join(proj, 'build'))
-    airflash.remember(proj, found('10.42.0.104', 'aa', 'airflash-9220'))
-    assert airflash.load_board(proj) == saved
+    airflash.remember(os.path.join(proj, 'build'), found('10.42.0.104', 'aa', 'airflash-9220'))
+    assert airflash.load_board(os.path.join(proj, 'build')) == saved
     write(os.path.join(proj, 'build'), 'airflash.json', b'{damaged')
-    assert airflash.load_board(proj) is None
+    assert airflash.load_board(os.path.join(proj, 'build')) is None
 
 # `find` remembers a lone board only if the project has none yet: it never replaces the board it flashes
 real_find = airflash.find_boards
 airflash.find_boards = lambda a: (NET, [found('10.42.0.7', 'bb')])
 with tempfile.TemporaryDirectory() as proj, contextlib.redirect_stdout(io.StringIO()):
     os.mkdir(os.path.join(proj, 'build'))
-    airflash.cmd_find(argparse.Namespace(project=proj))
-    assert airflash.load_board(proj)['mac'] == 'bb'  # nothing remembered yet: remembered
-    airflash.remember(proj, saved)
-    airflash.cmd_find(argparse.Namespace(project=proj))
-    assert airflash.load_board(proj) == saved  # a different board is remembered: unchanged
+    airflash.cmd_find(argparse.Namespace(project=proj, build=os.path.join(proj, 'build')))
+    assert airflash.load_board(os.path.join(proj, 'build'))['mac'] == 'bb'  # nothing remembered yet: remembered
+    airflash.remember(os.path.join(proj, 'build'), saved)
+    airflash.cmd_find(argparse.Namespace(project=proj, build=os.path.join(proj, 'build')))
+    assert airflash.load_board(os.path.join(proj, 'build')) == saved  # a different board is remembered: unchanged
 airflash.find_boards = real_find
 
 # mDNS: a fake responder on localhost gets our one question and answers it, like a board on the Wi-Fi would
@@ -370,7 +370,7 @@ assert '`run` to try it again' in airflash.rollback_message(abort % b'no IP addr
 no_mem = abort % b'airflash_start() failed (ESP_ERR_NO_MEM)'
 assert airflash.network_abort(no_mem) == (60, 'airflash_start() failed (ESP_ERR_NO_MEM)')
 start_failed = ("the new app's airflash couldn't start (ESP_ERR_NO_MEM) and the board rolled back:\n"
-                '  is port 8080 or 3333 already used by the app, or is memory short? (menuconfig → airflash → ports)\n')
+                "  is one of airflash's ports already used by the app (menuconfig → airflash), or is memory short?\n")
 assert airflash.rollback_message(no_mem) == start_failed + 'fix it and flash again'
 assert airflash.rollback_message(no_mem + tail(16, 6, 6, b'boot1\n'.ljust(16, b'\0'))) == \
     start_failed + 'last logs:\n  boot1\nfix it and flash again'
@@ -387,15 +387,15 @@ assert airflash.other_network({'host': 'board.local'}, here, '10.0.1.5') is None
 # giving up on a board: named after the remembered board if it's the one we tried
 with tempfile.TemporaryDirectory() as proj:
     os.mkdir(os.path.join(proj, 'build'))
-    airflash.remember(proj, saved)
-    msg = str(airflash.not_found(argparse.Namespace(project=proj, host='10.42.0.104', subnet=NET)))
+    airflash.remember(os.path.join(proj, 'build'), saved)
+    msg = str(airflash.not_found(argparse.Namespace(project=proj, build=os.path.join(proj, 'build'), host='10.42.0.104', subnet=NET)))
     assert msg == ('airflash-9220 is not answering on 10.42.0.0/24. Check:\n'
                    '  - is the board powered?\n'
                    "  - is the router on, with 2.4 GHz enabled? (the ESP can't use 5 GHz)\n"
                    '  - did the Wi-Fi name or password change? then set them in idf.py menuconfig → airflash → Wi-Fi '
                    'and run idf.py -p <port> airflash-install (USB)\n'
                    'to see exactly why: plug in USB and run  idf.py -p <port> monitor'), msg
-    assert str(airflash.not_found(argparse.Namespace(project=proj, host='10.42.0.9', subnet=NET))).startswith(
+    assert str(airflash.not_found(argparse.Namespace(project=proj, build=os.path.join(proj, 'build'), host='10.42.0.9', subnet=NET))).startswith(
         '10.42.0.9 is not answering on 10.42.0.0/24.')
 
 # a fake updater after a flash: the new app never answers, the updater has a dump saying Wi-Fi failed
@@ -629,6 +629,7 @@ assert airflash.NO_WIFI == ("this app has no Wi-Fi settings airflash can use: se
 # an updater older than this component: noted once per command
 assert airflash.version_tuple('0.10.0') > airflash.version_tuple('0.9.1') and airflash.COMPONENT_VERSION
 assert airflash.drift_note('0.1.0', '0.1.0') is None and airflash.drift_note('0.2', '0.1.0') is None
+assert airflash.drift_note('0.1.0', '0.1.1') is None  # a patch release keeps the updater
 assert airflash.drift_note('0.0.9', '0.1.0') == ("note: this board's updater is 0.0.9, your airflash component is 0.1.0: "
                                                   'update it over USB with idf.py -p <port> airflash-install')
 FakeUpdater.routes['/info'] = b'{"updater":{"version":"0.0.1","running_because":"no_app"},"app":{},"auth":true}'

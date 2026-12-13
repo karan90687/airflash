@@ -106,7 +106,7 @@ static void crash_task(void *arg)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The web page (port 80; airflash itself uses 8080 and 3333)
+// The web page (port 80; airflash itself uses 8080 and 3333 by default)
 
 static const char *reset_reason(void)
 {

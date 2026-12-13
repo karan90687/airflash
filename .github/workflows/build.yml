@@ -1,0 +1,40 @@
+# Builds airflash on every ESP-IDF version below, in Espressif's own Docker images (nothing to install locally).
+# Compile + link + the tool's tests only: running on a board stays a manual test.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        idf: [v5.2.8, v5.3.6, v5.4.5, v5.5.6, v6.0.3, v6.1.1]
+    runs-on: ubuntu-latest
+    container: espressif/idf:${{ matrix.idf }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: tool tests (with this ESP-IDF's Python)
+        run: |
+          . $IDF_PATH/export.sh
+          python components/airflash/tool/test_airflash.py
+
+      - name: demo app (built with -B, as idf.py -B does)
+        run: |
+          . $IDF_PATH/export.sh
+          # build every version in the matrix, also ones outside the manifest's supported range
+          sed -i 's/^  idf: .*/  idf: ">=5.0"/' components/airflash/idf_component.yml
+          cd components/airflash/examples/demo
+          idf.py -B build_ci -D IDF_TARGET=esp32s3 build
+
+      - name: updater
+        run: |
+          . $IDF_PATH/export.sh
+          idf.py -C components/airflash/updater -B /tmp/updater -D SDKCONFIG=/tmp/updater/sdkconfig -D IDF_TARGET=esp32s3 build

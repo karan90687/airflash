@@ -49,11 +49,11 @@ def port_given(argv):
 def action_extensions(base_actions, project_path):
     def command(name, extra=()):
         def callback(action, ctx, args, airflash_host, airflash_token, **kwargs):
-            argv = [name, args.project_dir] + list(extra)
+            argv = [name, args.project_dir, '--build-dir', args.build_dir] + list(extra)  # -B, else <project>/build
             if name == 'install':  # USB: the port from -p or ESPPORT, the app is built (depends on all)
                 if not args.port:
                     raise SystemExit('airflash: the USB install needs the board\'s port: idf.py -p <port> airflash-install')
-                argv = ['install', args.project_dir, '--port', args.port]
+                argv = ['install', args.project_dir, '--build-dir', args.build_dir, '--port', args.port]
             elif name == 'flash' and port_given(sys.argv[1:]):
                 print('note: airflash-flash goes over Wi-Fi and ignores -p; the USB install is '
                       'idf.py -p <port> airflash-install')

@@ -1,4 +1,4 @@
-version: "0.1.0"
+version: "0.1.1"
 description: "Flash and monitor ESP32-S3 apps over Wi-Fi after a one-time USB install (idf.py -p <port> airflash-install)"
 license: "MIT"
 url: "https://github.com/karan90687/airflash"
@@ -8,7 +8,7 @@ targets:
 dependencies:
   idf: ">=5.4.3,<5.5"
   espressif/mdns: "^1"
-# updater/ is a separate ESP-IDF project (built by airflash-flash), shipped as source. compote already leaves out
+# updater/ is a separate ESP-IDF project (built by airflash-install), shipped as source. compote already leaves out
 # build/, managed_components/, dependencies.lock and __pycache__; these are local or generated too.
 # sdkconfig (not sdkconfig.defaults): may hold Wi-Fi credentials and the pairing token.
 files:

@@ -10,7 +10,7 @@ Flash and monitor ESP32-S3 apps over Wi-Fi with `idf.py`. Plug in USB once per b
 **1. Add the component**
 
 ```bash
-idf.py add-dependency "hexcore/airflash==0.1.0"
+idf.py add-dependency "hexcore/airflash==0.1.1"
 ```
 
 **2. Start it** in `app_main()`, after your network is up:
