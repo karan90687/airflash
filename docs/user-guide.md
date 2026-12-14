@@ -6,7 +6,7 @@ Setup: see the [README](../README.md#quick-start).
 ## Requirements
 
 - ESP32-S3, in an `idf.py` (CMake) project.
-- ESP-IDF 5.4.3 or a later 5.4.x.
+- ESP-IDF 5.2 to 5.5. Every version is built on each change; boards are tested with 5.4.3.
 - The laptop and the board on the same 2.4 GHz Wi-Fi. A USB cable, once per board.
 - Tested on Seeed XIAO ESP32-S3 (8 MB), ESP32-S3 DevKit (16 MB) and ESP32-S3-Korvo-2 (16 MB).
 
@@ -172,7 +172,7 @@ Fixed: a new app gets 60 s to get online, a crash counts toward the crash loop w
 
 ## Limits
 
-- ESP32-S3 and ESP-IDF 5.4.x only.
+- ESP32-S3 and ESP-IDF 5.2 to 5.5 only (not 6.x yet).
 - The laptop must be on the board's network (no guest networks with client isolation).
 - Traffic is not encrypted: someone on the network can read the logs.
 - ROM and bootloader lines show only over USB.

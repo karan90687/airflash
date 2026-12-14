@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        idf: [v5.2.8, v5.3.6, v5.4.5, v5.5.6, v6.0.3, v6.1.1]
+        idf: [v5.2.8, v5.3.6, v5.4.5, v5.5.6]
     runs-on: ubuntu-latest
     container: espressif/idf:${{ matrix.idf }}
     defaults:
@@ -29,8 +29,6 @@ jobs:
       - name: demo app (built with -B, as idf.py -B does)
         run: |
           . $IDF_PATH/export.sh
-          # build every version in the matrix, also ones outside the manifest's supported range
-          sed -i 's/^  idf: .*/  idf: ">=5.0"/' components/airflash/idf_component.yml
           cd components/airflash/examples/demo
           idf.py -B build_ci -D IDF_TARGET=esp32s3 build
 

@@ -6,7 +6,7 @@ repository: "https://github.com/karan90687/airflash.git"
 targets:
   - esp32s3
 dependencies:
-  idf: ">=5.4.3,<5.5"
+  idf: ">=5.2,<6.0"
   espressif/mdns: "^1"
 # updater/ is a separate ESP-IDF project (built by airflash-install), shipped as source. compote already leaves out
 # build/, managed_components/, dependencies.lock and __pycache__; these are local or generated too.

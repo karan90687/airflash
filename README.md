@@ -3,7 +3,7 @@
 Flash and monitor ESP32-S3 apps over Wi-Fi with `idf.py`. Plug in USB once per board; after that, flashing,
 `idf.py monitor` (with crash decoding) and crash dumps all work over Wi-Fi.
 
-**Needs:** ESP32-S3 · ESP-IDF 5.4.x · the laptop and the board on the same 2.4 GHz Wi-Fi.
+**Needs:** ESP32-S3 · ESP-IDF 5.2 to 5.5 · the laptop and the board on the same 2.4 GHz Wi-Fi.
 
 ## Quick start
 
@@ -107,7 +107,7 @@ it with `airflash-coredump`, fix it and reflash over Wi-Fi.
 
 ## Limits
 
-- ESP32-S3 and ESP-IDF 5.4.x only, so far.
+- ESP32-S3 and ESP-IDF 5.2 to 5.5 only, so far (not 6.x yet).
 - The laptop must be on the board's network. A new network means `airflash-install` again.
 - Pairing locks the board to your token, but traffic is not encrypted: use trusted networks.
 

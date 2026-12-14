@@ -67,9 +67,12 @@ def main():
     print(f'airflash token: {token}\n'
           f'  {line2}\n'
           f'  Anyone else who should flash or watch this board needs this token (file or AIRFLASH_TOKEN).')
-    if old not in (None, token):
-        print("note: this laptop's airflash tool uses a different token (~/.airflash/token): "
-              "set AIRFLASH_TOKEN to this one, or replace that file if all your boards use it")
+    if old not in (None, token) and src == MENU:  # the project's commands read menuconfig: nothing to do there
+        print(f"note: this project's idf.py airflash-* commands use it automatically. {path} holds a different "
+              "token, so elsewhere (another project, airflash.py on its own) set AIRFLASH_TOKEN to this one")
+    elif old not in (None, token):
+        print(f'note: {path} holds a different token: commands without AIRFLASH_TOKEN set use that one '
+              'and will be refused by this board')
     if len(token) < 16:
         print('note: short token: someone on your Wi-Fi who records one login could guess it')
 
